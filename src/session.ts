@@ -22,6 +22,7 @@ import { actionCapability, type ActionCapability } from "./action-capability.ts"
 import { browserAttempt, nativeAttempt, type ActionAttempt } from "./action-attempt.ts";
 import type { FlowReply, FlowTick } from "./window-flow.ts";
 import type { NativeFlow } from "./native-flow.ts";
+import type { PixelMatcher, VisualFlow, VisualStep } from "./visual-flow.ts";
 import { DEFAULT_MAX_LONG_EDGE, FULL_RESOLUTION, nativeImageCap, type CuaVisionSettings } from "./cua-image-settings.ts";
 import { REMOTE_DESKTOP_DISPLAY, type DisplayMode } from "./display-mode.ts";
 import { WEBVIEW2_DEBUGGING, type MachineHost, type ProcessHealth, type TextLine } from "./machine-host.ts";
@@ -1729,13 +1730,13 @@ export class ComputerSession {
       const entry = await this.webEntry(ref, signal);
       if (!("ref" in entry)) return entry;
       try {
-        const { frame, png, url, title } = await entry.web!.request<{ frame: PageFrame; png: string; url: string; title: string }>("capturePageFrame", {}, signal);
+        const { frame, png, url, title, visual } = await entry.web!.request<{ frame: PageFrame; png: string; url: string; title: string; visual?: boolean }>("capturePageFrame", {}, signal);
         const bytes = await pageFramePng(Buffer.from(png, "base64"), frame);
         const image: Content = { type: "image", data: bytes.toString("base64"), mimeType: "image/png" };
         await this.activity(entry, { kind: "inspect" }, signal, image);
         if (!this.allowed(entry) || signal?.aborted) return this.result("refused", "Observation revoked or cancelled; pixels withheld.");
         return this.result("observed", `Browser page viewport, ${frame.width}x${frame.height} image pixels. Use computer_click on this window with space: "frame:${frame.id}", x and y from this image (origin at top left).`,
-          { url, title }, { ...this.addressed(entry), page_frame: frame,
+          { url, title, ...(visual && entry.owned ? { visual_flow: true } : {}) }, { ...this.addressed(entry), page_frame: frame,
             agent_image: { route: "playwright_screenshot", kind: "page", coordinate_space: "page_image_pixels",
               output: { width: frame.width, height: frame.height, bytes: bytes.length, mimeType: "image/png",
                 hash: createHash("sha256").update(bytes).digest("hex") } } }, [image]);
@@ -1821,42 +1822,74 @@ export class ComputerSession {
   }
 
   /** Only this session's claimed, launched Windows applications, even when desktop-wide mode is on. */
-  canFlowNative(ref: string): boolean {
+  canFlowNative(ref: string, visual = false): boolean {
     const entry = this.entries.get(ref);
     return !!entry?.owned && !entry.web && !entry.pendingApproval && this.platform === "windows" && !this.driver.sourceDomain &&
       !this.scope.launchedOnly && !this.driver.inputStopped && this.inputAllowed(entry) && this.launched.has(entry.target.pid) &&
-      !!this.driver.windowClaims && this.claims.has(entry.target.window_id) && !!this.driver.semanticActions && !!this.driver.flowWindowReady;
+      !!this.driver.windowClaims && this.claims.has(entry.target.window_id) && (visual || !!this.driver.semanticActions) && !!this.driver.flowWindowReady;
   }
 
-  /** Each sample and its possible semantic dispatch share one queue slot. No background task keeps an
-   * old UI token or grants the caller the private samples. Read-only calls drain on cancellation. */
-  nativeFlowTick(ref: string, first: string | undefined, flow: NativeFlow, mode: ComputerMode, tick: FlowTick, signal: AbortSignal): Promise<FlowReply> {
-    const deadline = performance.now() + tick.budget;
+  /** One queue slot per sample and guarded dispatch. Private captures never authorize later calls. */
+  nativeFlowTick(ref: string, first: string | undefined, mode: ComputerMode, signal: AbortSignal,
+    task: { ui: NativeFlow; tick: FlowTick } | { visual: VisualFlow; tick: FlowTick<VisualStep> }): Promise<FlowReply> {
+    const deadline = performance.now() + task.tick.budget;
+    const visual = "visual" in task;
     return this.queue<FlowReply>(async () => {
       const entry = this.entries.get(ref);
-      const admitted = () => !signal.aborted && performance.now() < deadline && mode === this.getMode() && this.canFlowNative(ref);
+      const admitted = () => !signal.aborted && performance.now() < deadline && mode === this.getMode() && this.canFlowNative(ref, visual);
       if (!entry || !admitted() || entry.observation?.id !== first || entry.observation?.pixelsOnly || entry.dom)
         return { state: "stop", reason: "Window permission, identity or observation changed." };
       try {
-        // capture checks the native lifetime both before and after the UI walk. Don't interrupt the shared
-        // identity peer: cancellation stops the scheduler and any subsequent input, not a read already sent.
-        const sample = await this.capture(entry, undefined, undefined, { granularity: "ui" }, true, false,
+        // Let a pending lifetime check drain on cancel. Visual decisions use the same cap and the raw,
+        // unannotated image, without acquiring an accessibility tree or changing the user's point space.
+        const options: UiCaptureOptions = visual ? { granularity: "image", ...task.visual.size, guides: { grid:false, action:false } } : { granularity: "ui" };
+        const sample = await this.capture(entry, undefined, undefined, options, true, false,
           Math.max(1, Math.min(5000, Math.floor(deadline - performance.now()))));
-        if (!admitted() || sample.details.status !== "observed") return { state: "stop", reason: "No current authorized UI sample." };
+        if (!admitted() || sample.details.status !== "observed") return { state: "stop", reason: "No current authorized window sample." };
         if (!await this.driver.flowWindowReady?.(entry.target, entry.identity) || !admitted())
           return { state: "stop", reason: "Window hidden, changed, closed or another window appeared." };
-        const next = flow.sample(sample, tick);
+        const next = visual ? await task.visual.sample(sample, entry.frame, task.tick) : task.ui.sample(sample, task.tick);
         if (!("action" in next)) return next;
         if (!admitted()) return { state: "stop", reason: "Stopped before dispatch." };
         const result = await this.actionWork(next.action, signal, admitted)();
         const attempt = result.details.action_attempts?.[0];
-        if (result.details.status === "refused") return { state: "stop", attempt, reason: "UI Automation refused the requested operation." };
-        if (result.details.status !== "delivered" || !admitted() || attempt?.observed_route !== "native_uia")
+        if (result.details.status === "refused") return { state: "stop", attempt, reason: "Native driver refused the requested operation." };
+        if (result.details.status !== "delivered" || !admitted() || (visual ? attempt?.observed_delivery !== "background" : attempt?.observed_route !== "native_uia"))
           return { state: "unknown", attempt, reason: "Native input may have reached the control." };
         return { state: "sent", attempt };
       } finally {
+        if (visual) entry.frame = undefined;
         entry.observation = undefined; entry.detail = undefined; entry.windowState = undefined;
       }
+    });
+  }
+
+  /** Pure visual page decisions use the pixels displayed by page-image, never the DOM snapshot. The
+   * worker validates the original frame chain and remaps only a fresh frame immediately before input. */
+  visualPageTick(ref: string, matcher: PixelMatcher, mode: ComputerMode, tick: FlowTick<VisualStep>, signal: AbortSignal): Promise<FlowReply> {
+    const deadline = performance.now() + tick.budget;
+    return this.queue<FlowReply>(async () => {
+      const remaining = () => Math.max(1, Math.floor(deadline - performance.now()));
+      signal.throwIfAborted();
+      const entry = await this.current(ref);
+      if (!entry?.owned || !entry.web || this.scope.launchedOnly || this.driver.sourceDomain)
+        return { state: "stop", reason: "No session-owned local browser." };
+      const allowed = () => mode === this.getMode() && !signal.aborted && performance.now() < deadline && !this.driver.inputStopped &&
+        this.inputAllowed(entry) && (!this.driver.windowClaims || this.claims.has(entry.target.window_id));
+      if (!allowed()) return { state:"stop", reason:"Visual flow interrupted." };
+      entry.dom = undefined; entry.observation = undefined; entry.detail = undefined; entry.windowState = undefined;
+      const origin = tick.revision;
+      const shot = await entry.web.request<{ frame:PageFrame; png:string } | FlowReply>("visualFrame", { origin }, signal, remaining());
+      if (!("frame" in shot)) return { state:"stop", reason:shot.reason ?? "No current browser frame." };
+      if (!allowed() || !shot.frame?.id || shot.frame.id === origin) return { state:"stop", reason:"No fresh frame." };
+      const png = await pageFramePng(Buffer.from(shot.png,"base64"), shot.frame);
+      const decision = await matcher.sample(png, tick, shot.frame.id);
+      if (!("point" in decision)) return decision;
+      if (!allowed() || tick.phase !== "send" || tick.step.action?.action !== "click") return { state:"stop", reason:"Visual input refused." };
+      await this.activity(entry, { kind:"action" }, signal, undefined, undefined, "click");
+      if (!allowed() || await this.current(ref) !== entry || !allowed()) return { state:"stop", reason:"Window changed before click." };
+      const reply = await entry.web.request<FlowReply>("visualFrame", { origin, frameId:shot.frame.id, point:decision.point }, signal, remaining());
+      return allowed() ? reply : { state:"unknown", reason:"The page click may have landed." };
     });
   }
 

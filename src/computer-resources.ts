@@ -8,6 +8,8 @@ import { ShortAddresses, SHORT_REFERENCE } from "./short-addresses.ts";
 import { parseComputerViews } from "./computer-views.ts";
 import { WindowFlows, flowRequest, type FlowReceipt } from "./window-flow.ts";
 import { NativeFlow } from "./native-flow.ts";
+import { PixelMatcher, VisualFlow } from "./visual-flow.ts";
+import type { PageFrame } from "./web-geometry.ts";
 import { checkedName, type ProcessHealth } from "./machine-host.ts";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { execFile } from "node:child_process";
@@ -173,7 +175,7 @@ const sameTarget = (a: ObservationTarget, b: ObservationTarget) => a.window_ref 
 interface Owner { session: ComputerSession; machine: string; sandbox?: string }
 /** The machine and sandbox a receipt names. */
 type Place = { machine: string; sandbox?: string };
-interface Snapshot { target: ObservationTarget; result: ComputerResult }
+interface Snapshot { target: ObservationTarget; result: ComputerResult; displayedImage?: boolean }
 /** Full resolution does not imply a UI walk. Keep an image-only baseline image-only through input and settling. */
 const inputGranularity = (snapshot?: Snapshot) => snapshot?.result.details.granularity === "image" ? "image" : "full";
 /** A running sandbox with its own guest session. */
@@ -379,6 +381,8 @@ export class ComputerResources {
   private readonly sandboxWork = new Map<string, { summary: string; startedAt: number }>();
 
   private readonly flows = new WindowFlows();
+  /** A displayed page image is a frame, not a DOM observation. At most one per browser, three overall. */
+  private readonly visualFrames = new Map<string, { window: string; frame: PageFrame; png: Buffer }>();
   private flowEpoch = 0;
   cancelFlows(clear = false) {
     this.flowEpoch++; // Invalidate a start still resolving the observation's owner.
@@ -639,7 +643,7 @@ export class ComputerResources {
    * result lists each released part and how its cleanup ended.
    */
   private async closeMachine(name: string): Promise<ComputerResult> {
-    if (name === LOCAL_MACHINE) await this.cancelFlows(true);
+    if (name === LOCAL_MACHINE) { this.visualFrames.clear(); await this.cancelFlows(true); }
     await this.openHost(name)?.desktopActivity?.end("interrupted");
     const sandboxes = [...this.sandboxes.values()].filter(sandbox => (sandbox.machine ?? LOCAL_MACHINE) === name);
     const parts = await Promise.all(sandboxes.map(sandbox => this.closeSandbox(sandbox).then(result => [computerSource("sandbox", sandbox.ref), result] as const,
@@ -747,16 +751,17 @@ export class ComputerResources {
   }
   /** Forget a window's observations: all of them, or only its DOM snapshots or only its native captures, which a Read of the other kind keeps. */
   private retireWindow(ref: string, kind?: "dom" | "native"): void {
+    for (const [id, kept] of this.visualFrames) if (kept.window === ref) this.visualFrames.delete(id);
     for (const [id, entry] of this.snapshots) if (entry.target.window_ref === ref && (!kind || observationKind(entry.result) === kind)) this.retire(id);
   }
-  private remember(target: ObservationTarget, result: ComputerResult): ComputerResult {
+  private remember(target: ObservationTarget, result: ComputerResult, displayedImage = false): ComputerResult {
     const id = result.details.observation_id ?? result.details.agent_image?.image_id;
     // A delivered DOM action carries the page's next snapshot, which becomes the current observation.
     const observed = result.details.status === "observed" || result.details.status === "delivered" && result.details.dom !== undefined;
     if (!observed || typeof id !== "string") return result;
     // A window keeps one DOM snapshot and one native capture: a new one replaces only the earlier one of its kind.
     for (const [old, entry] of this.snapshots) if (sameTarget(entry.target, target) && observationKind(entry.result) === observationKind(result)) this.retire(old);
-    this.snapshots.set(id, { target, result });
+    this.snapshots.set(id, { target, result, displayedImage });
     if (target.window_ref !== undefined && result.details.ui) {
       this.lastUi.delete(target.window_ref);
       this.lastUi.set(target.window_ref, { observation_id: id, ui: result.details.ui });
@@ -850,7 +855,14 @@ export class ComputerResources {
     if (view.kind === "page-image") {
       if (address.kind !== "window") throw new ComputerRequestError("page-image needs the address of a browser window opened or attached with computer_open.");
       const { session } = await this.routeAddress(cwd, address, signal);
-      return session.observePageFrame(address.ref, signal);
+      const result = await session.observePageFrame(address.ref, signal);
+      const frame = result.details.page_frame, image = result.content.find(c => c.type === "image");
+      if (this.fast && session === this.local && frame && image?.type === "image" && result.details.state?.visual_flow === true) {
+        for (const [id, kept] of this.visualFrames) if (kept.window === address.ref) this.visualFrames.delete(id);
+        this.visualFrames.set(frame.id, {window:address.ref, frame, png:Buffer.from(image.data,"base64")});
+        while (this.visualFrames.size > 3) this.visualFrames.delete(this.visualFrames.keys().next().value!);
+      }
+      return result;
     }
     if (address.kind === "viewport") return this.readViewport(address, cwd, views, signal);
     if (address.kind !== "window" && address.kind !== "observation") {
@@ -960,7 +972,8 @@ export class ComputerResources {
       this.retireWindow(address.ref, view.kind === "dom" ? "dom" : "native");
       if (view.kind === "dom") return this.remember({ window_ref: address.ref }, await session.observeDom(address.ref, view.options, signal));
       if (view.kind !== "overview") throw new ComputerRequestError("Read an overview of the window, then element views on its returned observation address.");
-      return this.remember({ window_ref: address.ref }, await session.observe(address.ref, signal, undefined, undefined, undefined, view.capture, view.changes));
+      const displayedImage = view.capture.granularity === "image" && !view.changes && !view.ocr && !view.regions;
+      return this.remember({ window_ref: address.ref }, await session.observe(address.ref, signal, undefined, undefined, undefined, view.capture, view.changes), displayedImage);
     }
     if (address.kind === "display") {
       if (view.kind !== "overview" || Object.keys(view.capture).some(key => key !== "maxLongEdge" && key !== "scale"))
@@ -1238,11 +1251,25 @@ export class ComputerResources {
     const result = management ? await session.manageWindow(window, id, management, signal) : await session.restoreWindow(window, id, signal);
     return this.stamp(place, ComputerResources.watched(result, session.markWatches(window, String(action), started, performance.now())));
   }
-  /** Only the latest local page or native UI observation can authorize a flow. No backend fallback. */
+  /** Only a current local observation authorizes its own kind of flow. No backend fallback. */
   async flow(raw: unknown, cwd: string, signal?: AbortSignal): Promise<FlowReceipt> {
     if (!this.fast) throw new ComputerRequestError("Window flows need the fast trial.");
     const request = flowRequest(raw);
     if ("id" in request) return this.flows.control(request.id, request.action, signal);
+    if ("visual" in request && request.observation.startsWith("frame:")) {
+      const origin = request.observation.slice(6), kept = this.visualFrames.get(origin);
+      if (!kept) throw new ComputerRequestError("Use frame:<id> from a fresh local disposable browser page-image.");
+      if (request.visual.steps.some(s => s.action === "space")) throw new ComputerRequestError("Page visual flows take wait and click only.");
+      const window = kept.window, epoch = this.flowEpoch, mode = this.getMode();
+      const { session } = await this.route(cwd, { window_ref:window }, signal);
+      const matcher = await PixelMatcher.prepare(kept.png, kept.frame, request.visual);
+      matcher.remember(origin);
+      if (session !== this.local || !session.isBrowserWindow(window) || epoch !== this.flowEpoch || mode !== this.getMode() || this.visualFrames.get(origin) !== kept)
+        throw new ComputerRequestError("Page frame or permission expired.");
+      const id = this.flows.start(window, origin, request.pixelPlan, (tick, stop) => session.visualPageTick(window, matcher, mode, tick, stop), signal, "page-visual");
+      this.retireWindow(window);
+      return this.flows.control(id, request.action === "start" ? "status" : "wait", signal);
+    }
     const address = this.address(request.observation);
     if (address.kind !== "observation" || address.hint) throw new ComputerRequestError("Give a current observation, not a window or ref.");
     const snapshot = this.snapshot(address.ref), window = snapshot.target.window_ref;
@@ -1251,18 +1278,29 @@ export class ComputerResources {
     const { session } = await this.route(cwd, snapshot.target, signal);
     if (epoch !== this.flowEpoch) throw new ComputerRequestError("Cancelled before starting the flow.");
     if (session !== this.local || !this.grantsAuthority(address)) throw new ComputerRequestError("Stale observation. Read again.");
-    const browser = session.isBrowserWindow(window);
-    const revision = browser ? snapshot.result.details.dom?.flowRevision : address.ref;
-    if (!revision) throw new ComputerRequestError("Read the current page of a local disposable browser first.");
-    if (!browser && !session.canFlowNative(window)) throw new ComputerRequestError("Native flows require a session-opened, claimed Windows application with UI Automation.");
-    const native = browser ? undefined : new NativeFlow(snapshot.result, session.windowTarget(window)!, request.plan);
-    const mode = this.getMode();
+    const browser = session.isBrowserWindow(window), mode = this.getMode();
     let initial: string | undefined = address.ref;
-    const id = this.flows.start(window, revision, request.plan, (tick, stop) => {
-      if (mode !== this.getMode()) return Promise.resolve({ state: "stop", reason: "Computer mode changed." });
-      const first = initial; initial = undefined;
-      return native ? session.nativeFlowTick(window, first, native, mode, tick, stop) : session.flowTick(window, first, tick, stop);
-    }, signal, browser ? "browser" : "native");
+    const consume = () => { const first = initial; initial = undefined; return first; };
+    let id: string;
+    if ("visual" in request) {
+      if (browser || !snapshot.displayedImage || !session.canFlowNative(window, true))
+        throw new ComputerRequestError("Visual flows need an explicit image Read of a session-opened local Windows app.");
+      const visual = await VisualFlow.prepare(snapshot.result, session.windowTarget(window)!, session.windowFrame(window), request.visual);
+      // The original frame may have been spent while decoding it.
+      if (epoch !== this.flowEpoch || mode !== this.getMode() || !this.grantsAuthority(address) || !session.canFlowNative(window, true))
+        throw new ComputerRequestError("Visual observation or permission expired. Read again.");
+      id = this.flows.start(window, address.ref, request.pixelPlan, (tick, stop) =>
+        session.nativeFlowTick(window, consume(), mode, stop, { visual, tick }), signal, "visual");
+    } else {
+      const revision = browser ? snapshot.result.details.dom?.flowRevision : address.ref;
+      if (!revision) throw new ComputerRequestError("Read the current page of a local disposable browser first.");
+      if (!browser && !session.canFlowNative(window)) throw new ComputerRequestError("Native flows require a session-opened, claimed Windows application with UI Automation.");
+      const ui = browser ? undefined : new NativeFlow(snapshot.result, session.windowTarget(window)!, request.plan);
+      id = this.flows.start(window, revision, request.plan, (tick, stop) => {
+        if (mode !== this.getMode()) return Promise.resolve({ state: "stop", reason: "Computer mode changed." });
+        return ui ? session.nativeFlowTick(window, consume(), mode, stop, { ui, tick }) : session.flowTick(window, consume(), tick, stop);
+      }, signal, browser ? "browser" : "native");
+    }
     this.retireWindow(window);
     return this.flows.control(id, request.action === "start" ? "status" : "wait", signal);
   }

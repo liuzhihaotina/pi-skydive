@@ -1,0 +1,163 @@
+import { isDeepStrictEqual } from "node:util";
+import { Type, type Static } from "typebox";
+import { StringEnum } from "./string-enum.ts";
+import { decodeFrame, type PixelBox, type PixelFrame } from "./pixel-diff.ts";
+import { screenRect } from "./highlight-geometry.ts";
+import { shellDesktop } from "./shell-desktop.ts";
+import type { Action, ComputerResult, WindowFrame, WindowTarget } from "./session.ts";
+import type { FlowReply, FlowTick } from "./window-flow.ts";
+import type { WebAction } from "./web-browser.ts";
+
+const origin = Type.Integer({ minimum: 0, maximum: 2047 });
+const side = Type.Integer({ minimum: 8, maximum: 256 });
+const box = { x: origin, y: origin, width: side, height: side };
+const rule = Type.Object({ ...box,
+  match: Type.String({ pattern: "^(same|changed|#[0-9a-fA-F]{6})$", description: "same = original patch, changed = wait only, or #RRGGBB. Use the shown image pixels, not screen or CSS coordinates." }),
+  tolerance: Type.Optional(Type.Integer({ minimum: 0, maximum: 40, description: "Maximum per-channel deviation, default 18." })),
+  percent: Type.Optional(Type.Integer({ minimum: 5, maximum: 100, description: "Minimum matching area. Defaults: color 90%, same 98%, changed 15%." })),
+}, { additionalProperties: false });
+export const visualSchema = Type.Object({
+  anchor: Type.Optional(Type.Object(box, {additionalProperties: false, description: "Required for input: separate, unchanging, high-contrast patch in the initial image."})),
+  steps: Type.Array(Type.Object({ action: StringEnum(["wait", "click", "space"] as const), when: Type.Optional(rule), expect: rule },
+    { additionalProperties: false }), {minItems: 1, maxItems: 6}),
+}, { additionalProperties: false, description: "Instead of steps: image or page-image plan. wait takes expect; click the centre of when, or send one background Space (Windows only). Inputs need when and a distinct verifiable expect. No foreground fallback." });
+export type VisualSpec = Static<typeof visualSchema>;
+type Rule = Static<typeof rule>;
+export interface VisualStep { action?: WebAction; when?: Rule; expect: Rule }
+
+/** Validate the entire plan before consuming any observation. No arbitrary keys or unconstrained points. */
+export function visualSteps(spec: VisualSpec): VisualStep[] {
+  const validate = (r: Rule, readOnly: boolean) => {
+    if (r.match === "changed" && !readOnly) throw Error("changed is only a wait condition, never a trigger or input postcondition.");
+    if (r.match !== "changed" && r.percent !== undefined && r.percent < (r.match === "same" ? 90 : 70))
+      throw Error("Use at least 90% for a reference patch or 70% for a color.");
+  };
+  return spec.steps.map(s => {
+    validate(s.expect, s.action === "wait");
+    if (s.action === "wait") {
+      if (s.when) throw Error("A visual wait only takes expect.");
+      return { expect: s.expect };
+    }
+    if (!spec.anchor || !s.when) throw Error("Visual input needs a fixed anchor and a when condition.");
+    validate(s.when, false);
+    if (isDeepStrictEqual(s.when, s.expect)) throw Error("An input must have a different expected state.");
+    return { action: s.action === "click" ? { action: "click" } : { action: "press", key: "Space" }, when: s.when, expect: s.expect };
+  });
+}
+
+function layout(view: ComputerResult, target: WindowTarget, frame?: WindowFrame) {
+  const { state: s, captured, granularity, observation_id: id } = view.details;
+  if (!s || view.details.status !== "observed" || !id || id !== frame?.observation_id || !captured?.image || captured.ui || granularity !== "image" ||
+      s.pid !== target.pid || s.window_id !== target.window_id || typeof s.window_title !== "string" || typeof s.capture_id !== "string" || !s.capture_id)
+    throw Error("A current, capture-bound Windows image Read is required.");
+  const width = s.screenshot_width, height = s.screenshot_height;
+  const bounds = screenRect(s.window_bounds), desktop = shellDesktop(s.virtual_desktop);
+  if (!bounds || desktop.status !== "sampled" || !desktop.desktop_id || desktop.on_current_desktop !== true ||
+      typeof width !== "number" || typeof height !== "number" || ![width,height].every(n => Number.isSafeInteger(n) && n >= 8 && n <= 2048))
+    throw Error("Read the current desktop window at up to 2048 pixels on its long edge.");
+  return { title: s.window_title, desktop: desktop.desktop_id, bounds, width, height, originalWidth: s.screenshot_original_width,
+    originalHeight: s.screenshot_original_height, scale: s.scale_factor, cap: frame.size };
+}
+const overlaps = (a: PixelBox, b: PixelBox) => a.x < b.x + b.width && a.x + a.width > b.x && a.y < b.y + b.height && a.y + a.height > b.y;
+const inside = (b: PixelBox, f: {width:number; height:number}) => b.x + b.width <= f.width && b.y + b.height <= f.height;
+const centre = (r: PixelBox) => ({ x: r.x + Math.floor(r.width / 2), y: r.y + Math.floor(r.height / 2) });
+
+/** Constant areas of flat background must not authorize a click. Require real spatial contrast. */
+function textured(base: PixelFrame, rect: PixelBox): boolean {
+  const { data, width } = base;
+  let sum = 0, squares = 0;
+  for (let y = rect.y; y < rect.y + rect.height; y++) for (let x = rect.x; x < rect.x + rect.width; x++) {
+    const p = (width * y + x) * 4;
+    const luma = (data[p] * 3 + data[p + 1] * 6 + data[p + 2]) / 10;
+    sum += luma; squares += luma * luma;
+  }
+  const n = rect.width * rect.height;
+  return squares / n - (sum / n) ** 2 >= 16 ** 2;
+}
+
+/** Compare only the named patch against unannotated pixels. No OCR, UI tree, file or model access. */
+function matches(base: PixelFrame, now: PixelFrame, rule: Rule): boolean {
+  const { x, y, width, height, match, tolerance = 18 } = rule;
+  const color = match.startsWith("#") ? Buffer.from(match.slice(1), "hex") : undefined;
+  const required = rule.percent ?? (color ? 90 : match === "same" ? 98 : 15);
+  const a = color ?? base.data, b = now.data;
+  let count = 0;
+  for (let row = y; row < y + height; row++) for (let col = x; col < x + width; col++) {
+    const p = (row * now.width + col) * 4, q = color ? 0 : p;
+    if (b[p+3] !== 255 || (!color && a[q+3] !== 255)) throw Error("Transparent pixels cannot decide a visual flow.");
+    const close = Math.abs(b[p]-a[q]) <= tolerance && Math.abs(b[p+1]-a[q+1]) <= tolerance && Math.abs(b[p+2]-a[q+2]) <= tolerance;
+    if (match === "changed" ? !close : close) count++;
+  }
+  return count * 100 >= required * width * height;
+}
+
+/** A fixed-coordinate, same-layout visual loop. The initial raw frame is a reference, not input authority. */
+export class VisualFlow {
+  private constructor(private readonly target: WindowTarget, private readonly geometry: ReturnType<typeof layout>, private readonly matcher: PixelMatcher) {}
+  get size() { return this.geometry.cap; }
+  static async prepare(view: ComputerResult, target: WindowTarget, frame: WindowFrame | undefined, spec: VisualSpec) {
+    if (!frame) throw Error("The original image is unavailable; read the window with image again.");
+    const geometry = layout(view, target, frame);
+    const flow = new VisualFlow(target, geometry, await PixelMatcher.prepare(frame.png, geometry, spec));
+    flow.matcher.remember(view.details.state!.capture_id as string);
+    return flow;
+  }
+  async sample(view: ComputerResult, frame: WindowFrame | undefined, tick: FlowTick<VisualStep>): Promise<FlowReply | { action: Action }> {
+    try {
+      if (!frame || !isDeepStrictEqual(layout(view, this.target, frame), this.geometry)) return stop("Window, desktop or image geometry changed.");
+      const capture = view.details.state!.capture_id as string;
+      const decision = await this.matcher.sample(frame.png, tick, capture);
+      if (!("point" in decision)) return decision;
+      const binding = { window_ref: view.details.window_ref!, observation_id: frame.observation_id, delivery_mode: "background" as const };
+      if (tick.step.action?.action === "click") return {action: { ...binding, action:"click", ...decision.point }};
+      if (tick.step.action?.action === "press" && tick.step.action.key === "Space") return {action: { ...binding, action:"key", key:"space" }};
+      return stop("Unsupported visual input.");
+    } catch { return stop("Missing or invalid visual evidence."); }
+  }
+}
+
+const stop = (reason: string): FlowReply => ({state:"stop", reason});
+async function decode(png: Buffer, geometry: {width:number; height:number}) {
+  const pixels = await decodeFrame(png);
+  if (pixels.width !== geometry.width || pixels.height !== geometry.height || pixels.data.length !== pixels.width * pixels.height * 4)
+    throw Error("Image geometry changed.");
+  return pixels;
+}
+
+/** Shared pixel-only decision. The owner of the image, not this matcher, authorizes and maps the input. */
+export class PixelMatcher {
+  private readonly seen = new Set<string>();
+  private constructor(private readonly baseline: PixelFrame, private readonly anchor?: PixelBox) {}
+  remember(id: string) { this.seen.add(id); }
+  static async prepare(png: Buffer, size: {width:number; height:number}, spec: VisualSpec) {
+    if (![size.width, size.height].every(n => Number.isSafeInteger(n) && n >= 8 && n <= 2048)) throw Error("Unsupported frame size.");
+    const base = await decode(png, size);
+    if (spec.anchor && (!inside(spec.anchor, base) || !textured(base, spec.anchor))) throw Error("Choose a visible, high-contrast anchor inside the image.");
+    for (const step of spec.steps) for (const rule of [step.when, step.expect]) {
+      if (!rule) continue;
+      if (!inside(rule, base)) throw Error("Visual rectangle outside the image.");
+      if (spec.anchor && overlaps(rule, spec.anchor)) throw Error("Keep the anchor separate from monitored regions.");
+      if (rule === step.when && rule.match === "same" && !textured(base, rule)) throw Error("A template trigger needs a distinctive pattern.");
+    }
+    return new PixelMatcher(base, spec.anchor);
+  }
+  async sample(png: Buffer, tick: FlowTick<VisualStep>, id: string): Promise<FlowReply | { point: { x:number; y:number } }> {
+    if (!id || this.seen.has(id)) return stop("No new capture id.");
+    this.remember(id);
+    try {
+      const base = this.baseline, now = await decode(png, base);
+      if (this.anchor && !matches(base, now, { ...this.anchor, match:"same", tolerance:12, percent:99 })) return stop("Visual anchor changed.");
+      const { step, phase } = tick;
+      const done = matches(base, now, step.expect);
+      if (phase === "verify") return { state: done ? "matched" : "pending" };
+      if (done) return stop("Expected pixels already present. No input sent.");
+      if (!this.anchor || !step.when) return stop("Missing visual guard.");
+      const point = centre(step.when);
+      // A high aggregate match must not authorize a click on a covered or changed centre pixel.
+      const centreOK = step.action?.action !== "click" || matches(base, now, { ...step.when, ...point, width:1, height:1, percent:100 });
+      if (!centreOK || !matches(base, now, step.when)) return phase === "send" ? stop("Trigger changed before dispatch.") : {state:"pending"};
+      if (phase === "ready") return {state:"matched"};
+      return { point };
+    } catch { return stop("Missing or invalid visual evidence."); }
+  }
+}

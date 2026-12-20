@@ -44,6 +44,8 @@ For a series of actions, use `computer_session` to begin on the host machine bef
 
 ## React to motion
 
+For fixed, unambiguous visual regions in the fast trial, prefer `computer_flow` with `visual` instead of ordinary `steps`. Use a fresh `image` observation on a session-opened local Windows app, or `frame:<id>` from `page-image` on a disposable local browser. Use `wait` on a patch first when unsure. For input require an unchanged high-contrast anchor separate from the trigger and result, and an explicit expected visual state. Only click the centre of a known trigger; `space` is Windows-only. Never use visual flows for sensitive inputs or to work around a refusal. Verify the actual application result independently. A changed patch alone cannot prove success.
+
 To react to something moving, loop in Codemode:
 
 - Read a small `image` overview (`maxLongEdge` 640) each turn and send one input per turn.

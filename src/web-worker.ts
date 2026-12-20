@@ -46,7 +46,8 @@ const tabs: Tab[] = [];
 /** The tab every page operation targets. Only open, new_tab and switch_tab change it; popups never take it implicitly. */
 let active: Tab | undefined;
 /** Only the latest viewport capture of this browser can ground a click. */
-let pageFrame: { frame: PageFrame; tab: Tab; geometry: FrameGeometry[] } | undefined;
+interface FrameBinding { frame: PageFrame; tab: Tab; geometry: FrameGeometry[]; revision?: string; origin: string; spent?: boolean }
+let pageFrame: FrameBinding | undefined;
 const frameTrackerKey = `pi-page-frame-${randomUUID()}`;
 /** Tab and dialog events since the last snapshot, oldest first. */
 let events: string[] = [];
@@ -767,9 +768,7 @@ async function flow(tick: FlowTick, signal: AbortSignal): Promise<FlowReply> {
   const changed = () => signal.aborted || performance.now() >= deadline || !revision || revision !== flowRevision();
   if (changed()) return stop("Tab, document or permission changed.");
   const tab = current(), page = tab.page;
-  const blocked = async () => changed() || await untilDialog(tab, page.evaluate(() =>
-    document.visibilityState !== "visible" || Array.from(document.querySelectorAll('dialog[open], [aria-modal="true"], [role="dialog"], [role="alertdialog"]'))
-      .some(el => el.getClientRects().length > 0 && getComputedStyle(el).visibility !== "hidden"))) !== false || changed();
+  const blocked = async () => changed() || await pageBlocked(tab) || changed();
   let attempted = false;
   try {
     if (await blocked()) return stop("Page hidden, changed or blocked by a dialog.");
@@ -866,8 +865,16 @@ function readFrameGeometry(page: Page): Promise<FrameGeometry[]> {
   }, frameTrackerKey)));
 }
 
+// Safety metadata only. Neither selectors nor DOM text decide a visual action.
+async function pageBlocked(tab: Tab) {
+  return await untilDialog(tab, tab.page.evaluate(() =>
+    document.visibilityState !== "visible" || Array.from(document.querySelectorAll('dialog[open], [aria-modal="true"], [role="dialog"], [role="alertdialog"]'))
+      .some(el => el.getClientRects().length > 0 && getComputedStyle(el).visibility !== "hidden"))) !== false;
+}
+
 async function capturePageFrame() {
   pageFrame = undefined;
+  const flow = flowRevision();
   const tab = current(), page = idle(tab);
   const revision = tab.frameRevision;
   const before = await readFrameGeometry(page);
@@ -880,15 +887,16 @@ async function capturePageFrame() {
       !matchesViewport(raw, viewport) || JSON.stringify(before) !== JSON.stringify(after))
     throw Error("Could not establish a stable browser viewport. Read the window with page-image again.");
   const frame = { id: randomUUID(), ...pageImageSize(raw) };
-  pageFrame = { frame, tab, geometry: before };
-  return { frame, png: png.toString("base64"), url: page.url(), title: tab.title };
+  const revisionForFlow = flow && flow === flowRevision() ? flow : undefined;
+  pageFrame = { frame, tab, geometry: before, origin:frame.id, revision:revisionForFlow };
+  return { frame, png: png.toString("base64"), url: page.url(), title: tab.title, visual: !!revisionForFlow };
 }
 
 /** Check the exact capture immediately before any mouse or keyboard input, on the browser worker. */
-async function clickPageFrame(action: WebAction & { frameId?: string }) {
+async function clickPageFrame(action: WebAction & { frameId?: string }, visual?: AbortSignal) {
   const frame = pageFrame, tab = active;
   const stale = () => Error('This page-image frame is no longer current for this browser tab. Read the window with page-image again. Nothing was sent.');
-  if (!frame || frame.frame.id !== action.frameId || !tab || frame.tab !== tab) throw stale();
+  if (!frame || frame.spent || frame.frame.id !== action.frameId || !tab || frame.tab !== tab) throw stale();
   const move = action.events?.find(event => event.type === "move");
   if (action.action !== "timeline" || !move || move.target || move.x === undefined || move.y === undefined)
     throw Error("A page-image click needs an image point. Nothing was sent.");
@@ -900,15 +908,43 @@ async function clickPageFrame(action: WebAction & { frameId?: string }) {
     if (pageFrame === frame) pageFrame = undefined;
     throw stale();
   }
-  pageFrame = undefined;
+  if (visual) {
+    if (visual.aborted || !frame.revision || flowRevision() !== frame.revision) throw stale();
+    frame.spent = true; // Geometry may continue to anchor a visual flow, input authority may not.
+  } else pageFrame = undefined;
   try {
     const events = action.events!.map(event => event === move ? { ...event, ...point } : event);
     if (await untilDialog(tab, play(page, events, 5000)) === "dialog")
       note(`${tab.id}: click is waiting for the dialog; it may finish after the dialog is handled`);
+    if (visual) return visual.aborted || !frame.revision || flowRevision() !== frame.revision
+      ? { state:"unknown", reason:"Tab or dialog changed during click." } : { state:"sent" };
     return await snapshot({});
   } catch (error) {
     throwPageActionUncertain(error);
   }
+}
+
+/** Each visual tick inherits the original page frame's tab, document and exact scroll/zoom geometry.
+ * Only the most recent fresh frame may be clicked, once. No locator, page history or snapshot read. */
+async function visualFrame(args: { origin:string; frameId?:string; point?:{ x:number; y:number } }, signal: AbortSignal) {
+  const prior = pageFrame;
+  const stop = () => ({ state:"stop", reason:"The page, viewport or visual frame changed." });
+  if (!prior?.revision || prior.origin !== args.origin || prior.tab !== active || signal.aborted ||
+      prior.revision !== flowRevision() || await pageBlocked(prior.tab) || signal.aborted) return stop();
+  if (args.point) {
+    if (!args.frameId || prior.frame.id !== args.frameId || prior.spent || args.frameId === args.origin) return stop();
+    return clickPageFrame({ action:"timeline", frameId:args.frameId, events:[
+      { type:"move", at_ms:0, x:args.point.x, y:args.point.y },
+      { type:"button_down", at_ms:0, button:"left" }, { type:"button_up", at_ms:0, button:"left" },
+    ] }, signal);
+  }
+  const shot = await capturePageFrame();
+  const fresh = pageFrame;
+  if (!fresh || signal.aborted || fresh.tab !== prior.tab || fresh.revision !== prior.revision ||
+      JSON.stringify(fresh.geometry) !== JSON.stringify(prior.geometry) || await pageBlocked(prior.tab) ||
+      prior.revision !== flowRevision() || pageFrame !== fresh) { pageFrame = undefined; return stop(); }
+  fresh.origin = args.origin;
+  return { frame:shot.frame, png:shot.png };
 }
 
 async function screenshot({ target, highlight, css }: { target?: WebTarget; highlight?: boolean; css?: boolean }) {
@@ -1002,13 +1038,13 @@ input.on("line", line => {
   let request: { id: number; op: string; args: never; cancelFlow?: number };
   try { request = JSON.parse(line); } catch { process.stdout.write(JSON.stringify({ error: { message: "Invalid worker request." } }) + "\n"); return; }
   if (request?.cancelFlow !== undefined) { flowStops.get(request.cancelFlow)?.abort(); return; }
-  const controller = request?.op === "flow" ? new AbortController() : undefined;
+  const controller = request?.op === "flow" || request?.op === "visualFrame" ? new AbortController() : undefined;
   if (controller) flowStops.set(request.id, controller);
   operationsTail = operationsTail.then(async () => {
     let id: number | undefined;
     try {
       id = request.id;
-      const operation = controller ? (args: never) => flow(args, controller.signal)
+      const operation = controller ? (args: never) => request.op === "visualFrame" ? visualFrame(args, controller.signal) : flow(args, controller.signal)
         : Object.hasOwn(operations, request.op) ? operations[request.op] : undefined;
       if (!operation) throw new Error(`Unknown browser operation: ${request.op}`);
       process.stdout.write(JSON.stringify({ id, value: await operation(request.args) }) + "\n");

@@ -704,7 +704,7 @@ export function registerComputerTools(pi: ExtensionAPI, resources: ComputerResou
   const inputAnnotations = { readOnlyHint: false, destructiveHint: true, openWorldHint: true };
   if (resources.fast) pi.registerTool({
     ...common, name: "computer_flow", label: "Window flow", annotations: inputAnnotations,
-    description: "Run a short, verified plan on one local session-opened Windows app (strict UI Automation only) or one disposable browser page. Use run for one receipt, or start then wait by id while doing independent work. Each input is sent at most once. Only authorized low-risk actions. Stop on incomplete results; never replay a prefix.",
+    description: "Run a verified plan on a local session-opened Windows window or disposable browser page. Use steps for strict UI Automation or browser controls; visual instead for guarded image-only Windows actions. Use run for one receipt, or start then wait by id. Authorized low-risk actions only. Stop on incomplete results; never replay a prefix.",
     parameters: flowParameters,
     async execute(_id, params, signal, _update, ctx) {
       try {
@@ -712,7 +712,8 @@ export function registerComputerTools(pi: ExtensionAPI, resources: ComputerResou
         const running = r.outcome === "running", verified = r.outcome === "verified";
         const effect = verified ? "applied" : running || r.action_attempts.some(a => a.outcome !== "refused") ? "unknown" : "not-applied";
         const prefix = r.action_attempts.map(a => `${a.step + 1}:${a.operation}=${a.outcome}`).join(", ");
-        const text = `${r.backend === "native" ? "Windows" : "Browser"} flow ${r.id}: ${r.outcome}, ${r.verified_steps}/${r.total} steps verified, ${r.samples} samples in ${r.elapsed_ms} ms. ` +
+        const label = { native: "Windows", visual: "Windows visual", browser: "Browser", "page-visual": "Browser visual" }[r.backend];
+        const text = `${label} flow ${r.id}: ${r.outcome}, ${r.verified_steps}/${r.total} steps verified, ${r.samples} samples in ${r.elapsed_ms} ms. ` +
           (prefix ? `Dispatch: ${prefix}. ` : "") +
           (running ? `Phase: ${r.phase}. Use computer_flow wait or cancel with this id.` : verified ? "The requested conditions held. Read again before new input."
             : `${r.reason ?? "Stopped."} Read the window before deciding. Never replay the prefix.`);

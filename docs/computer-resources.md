@@ -130,6 +130,33 @@ Example for the disposable `FlowWindow` fixture (replace the observation address
 }
 ```
 
+### Fixed-region visual flows (fast trial only)
+
+For a known low-risk visual state without reliable controls, pass `visual` **instead of** top-level `steps`. Do not switch to this route after a refusal, unknown outcome or a user stop. Never use it for credentials, messages, purchases, deletion or other sensitive operations. Pixels cannot identify the meaning of a button or prove an app-level effect.
+
+- Windows: use the `Observation:` address of a fresh explicit `image` window Read (not a viewport, full/UI Read, stored crop or automatic successor). Only a local session-launched and claimed app is allowed. `wait`, a single capture-bound background `click` and one background `space` per authorized step are available. No foreground retry. A driver may not support background clicks on a given app.
+- Browser: use the literal `frame:<id>` from a fresh `page-image` Read of a disposable local browser. `wait` and frame-bound `click` only. A new page, tab, dialog, scroll, zoom or viewport geometry change invalidates the binding. The worker checks safety and geometry, not DOM text, for visual decisions.
+- Coordinates are integer pixels of the displayed image, not CSS, desktop or original-size coordinates. Use a long edge up to 2048 px. Rectangles are 8–256 px per side. Only the selected regions count, not unrelated animation. Every check gets a fresh image. Nothing is posted to a model during the flow.
+- A pure `wait` has only `expect`. For input, choose a separate, high-contrast `anchor` that stays fixed throughout. A `click` targets the centre of `when`; `space` is allowed only on Windows. `when` must still match and `expect` must not yet match just before dispatch. A lost anchor, invalid capture, duplicate frame or uncertainty stops the plan. A pending postcondition never triggers another dispatch.
+- `match`: `#RRGGBB` (default 90% area), `same` (98% match to the original unannotated patch) or `changed` (15% different; wait-only). Optional `tolerance` is a per-channel difference, default 18, maximum 40. Optional `percent` is an integer (minimum 70 for color, 90 for same, 5 for changed). Visual checks require `stable` 2–5 consecutive matches, default 2. Select an area with a distinctive pattern if using `same` as the input trigger. The normal flow deadline and cancellation rules apply.
+
+Example for the local Windows chart only (replace the observation and remeasure all regions on any different layout):
+
+```json
+{
+  "action":"start", "observation":"computer:local/o2ab",
+  "visual":{
+    "anchor":{"x":24,"y":24,"width":46,"height":30},
+    "steps":[{"action":"space",
+      "when":{"x":100,"y":120,"width":60,"height":40,"match":"#32CD32"},
+      "expect":{"x":320,"y":120,"width":60,"height":40,"match":"#1E90FF"}
+    }]
+  }
+}
+```
+
+Use `wait` with the returned job id in the same turn. Check `verified_steps` and `action_attempts`; if incomplete or uncertain, inspect the window before deciding. Do not submit the plan a second time. A `verified` visual result means only that the requested pixel conditions held.
+
 ## Work apart from the human's desktop
 
 - Windows Sandbox — its own focus, pointer, windows and clipboard; starts in 15–20 s, and the human's Windows session must be active. Networking is enabled. The guest has no Notepad.
