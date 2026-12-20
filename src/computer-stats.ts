@@ -5,12 +5,13 @@ export class ComputerStats {
   private run?: {
     start: number; turns: number; requests: number; calls: number; errors: number; routeCalls: number;
     active: Set<string>; busy: number; since: number; first?: number; last?: number;
+    scans:number; reads:number; gaps:number; longestGap:number;
   };
   private last?: string;
   constructor(private readonly clock = () => performance.now()) {}
   start() {
     // Automatic continuations and retries can start another low-level run before agent_settled.
-    this.run ??= { start: this.clock(), turns:0, requests:0, calls:0, errors:0, routeCalls:0, active:new Set(), busy:0, since:0 };
+    this.run ??= { start: this.clock(), turns:0, requests:0, calls:0, errors:0, routeCalls:0, active:new Set(), busy:0, since:0, scans:0, reads:0, gaps:0, longestGap:0 };
   }
   turn() { if(this.run)this.run.turns++; }
   request() { if(this.run)this.run.requests++; }
@@ -18,7 +19,12 @@ export class ComputerStats {
     const r=this.run;
     if(!r || !name.startsWith("computer_") || r.active.has(id))return;
     const now=this.clock();
-    if(!r.active.size)r.since=now;
+    if(!r.active.size) {
+      if(r.last!==undefined){r.gaps++;r.longestGap=Math.max(r.longestGap,now-r.last);}
+      r.since=now;
+    }
+    if(name==="computer_scan")r.scans++;
+    if(name==="computer_read")r.reads++;
     r.first??=now;r.active.add(id);r.calls++;
     if(name==="computer_route")r.routeCalls++;
   }
@@ -38,7 +44,8 @@ export class ComputerStats {
       `${r.turns} turns, provider request events: ${r.requests||"not exposed"}. `+
       `${r.calls} computer tool starts (${r.routeCalls} routed, ${r.errors} errors, ${r.active.size} unfinished), `+
       `${Math.round(r.busy)} ms overlapping tool intervals counted once; first-to-last tool ${Math.round(last-r.first)} ms. `+
-      "Includes scheduling; request events do not measure inference time or billing.";
+      `${r.reads} reads, ${r.scans} scans; ${r.gaps} between-tool gaps totalling ${Math.max(0,Math.round(last-r.first-r.busy))} ms `+
+      `(longest ${Math.round(r.longestGap)} ms). Includes scheduling and other work; neither gaps nor requests measure inference time or billing.`;
   }
   reset() { this.run=undefined;this.last=undefined; }
   report() {return this.last??"No settled computer run in this session.";}

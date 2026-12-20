@@ -2108,8 +2108,9 @@ export class ComputerSession {
 
   /** Pure visual page decisions use the pixels displayed by page-image, never the DOM snapshot. The
    * worker validates the original frame chain and remaps only a fresh frame immediately before input. */
-  visualPageTick(ref: string, mode: ComputerMode, signal: AbortSignal,
-    task: {matcher:PixelMatcher; tick:FlowTick<VisualStep>; routed?:boolean} | {observer:RegionObserver; tick:FlowTick<{}>}): Promise<FlowReply> {
+  visualPageTick<S extends {action?:WebAction}>(ref: string, mode: ComputerMode, signal: AbortSignal,
+    task: {matcher:{sample(png:Buffer,tick:FlowTick<S>,id:string):ReturnType<PixelMatcher["sample"]>}; tick:FlowTick<S>; routed?:boolean; preview?:boolean}
+      | {observer:RegionObserver; tick:FlowTick<{}>}): Promise<FlowReply> {
     const tick = task.tick, deadline = performance.now() + tick.budget;
     return this.queue<FlowReply>(async () => {
       const remaining = () => Math.max(1, Math.floor(deadline - performance.now()));
@@ -2133,7 +2134,7 @@ export class ComputerSession {
       await this.activity(entry, { kind:"action" }, signal, undefined, undefined, "click");
       if (!allowed() || await this.current(ref) !== entry || !allowed()) return { state:"stop", reason:"Window changed before click." };
       const reply = await entry.web.request<FlowReply>("visualFrame", { origin, frameId:shot.frame.id, point:decision.point,
-        ...(tick.locked ? { relocated:true } : {}), ...(task.routed ? {routed:true} : {}) }, signal, remaining());
+        ...(tick.locked ? { relocated:true } : {}), ...(task.routed ? {routed:true} : {}), ...(task.preview ? {preview:true} : {}) }, signal, remaining());
       return allowed() ? reply : { state:"unknown", reason:"The page click may have landed." };
     });
   }

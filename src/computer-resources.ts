@@ -19,6 +19,7 @@ import { detectShapes, visionRequest, type VisionReport } from "./visual-shape.t
 import { locateSemantic } from "./visual-semantic.ts";
 import { SemanticPins, parseFind } from "./visual-query.ts";
 import { WindowsInk } from "./vision-ocr.ts";
+import { PreviewScan, ScanReader, scanRequest, type ScanItem } from "./visual-scan.ts";
 import { RegionObserver } from "./visual-memory.ts";
 import type { PageFrame } from "./web-geometry.ts";
 import { checkedName, type ProcessHealth } from "./machine-host.ts";
@@ -1347,14 +1348,8 @@ export class ComputerResources {
     return result;
   }
 
-  /** Only cached raw pixels. A semantic match may supply a single-use constraint, never input authority. */
-  async vision(raw: unknown, cwd: string, signal?: AbortSignal): Promise<VisionReport> {
-    if (!this.fast) throw new ComputerRequestError("Visual discovery needs the fast trial.");
-    const started = performance.now(), epoch = this.flowEpoch, mode = this.getMode();
-    const { observation, within, find } = visionRequest(raw);
-    const query = find === undefined ? undefined : parseFind(find);
-    const local = this.local;
-    if (!local || signal?.aborted) throw new ComputerRequestError("Read a local window first.");
+  /** Resolve explicit image evidence, never a desktop, cached UI tree or an unclaimed window. */
+  private visualSource(observation:string, local:ComputerSession) {
     let png: Buffer, window: string, source: string, valid: () => boolean;
     if (observation.startsWith("frame:")) {
       const id = observation.slice(6), kept = this.visualFrames.get(id);
@@ -1372,6 +1367,74 @@ export class ComputerResources {
       png = frame.png; source = address.ref;
       valid = () => this.grantsAuthority(address) && local.windowFrame(window) === frame && local.holdsObservation(window,address.ref) && local.canReadReceipt(window);
     }
+    return {window,png,source,valid};
+  }
+
+  /** One observation for a sheet of regions, or one synchronous, fixed list of disposable page previews.
+   * Only the latter spends the frame. Results do not enter the persistent flow registry. */
+  async scan(raw:unknown,cwd:string,signal?:AbortSignal) {
+    const start=performance.now(),epoch=this.flowEpoch,mode=this.getMode(),local=this.local;
+    if(!this.fast || !local || signal?.aborted || this.recognizing)throw new ComputerRequestError("No local scan available.");
+    const p=scanRequest(raw), {window,png,valid}=this.visualSource(p.observation,local);
+    const {session}=await this.route(cwd,{window_ref:window},signal);
+    const job=new AbortController();
+    const deadline=AbortSignal.timeout(p.timeout);
+    const cancel=AbortSignal.any([job.signal,deadline,...(signal?[signal]:[])]);
+    const reader=new ScanReader(this.ink.read,p.language,cancel);
+    const admitted=()=>local===this.local && session===local && epoch===this.flowEpoch && mode===this.getMode() &&
+      !cancel.aborted && performance.now()-start<p.timeout && !this.flows.busy(window) && !this.drafts.has(window) && valid();
+    this.checkFresh(window);
+    if(!admitted() || this.routes.has(window) || this.recognizing) throw new ComputerRequestError("Stale scan or busy window.");
+    this.recognizing=job;this.routes.set(window,job);
+    let started=false;
+    const metrics=()=>({elapsed_ms:Math.round(performance.now()-start),ocr_ms:Math.round(reader.ocr_ms),ocr_calls:reader.passes});
+    try {
+      const base=await decodeFrame(png);
+      if(!admitted() || base.width>2048 || base.height>2048 || base.data.length!==4*base.width*base.height)throw Error("Invalid scan frame.");
+      if("regions" in p){
+        const items=await reader.regions(base,p.regions);
+        if(!await local.visualSourceCurrent(window) || !admitted())throw Error("Scan source changed.");
+        return {...metrics(),outcome:"observed",effect:"not-applied",items,action_attempts:[],frames:0};
+      }
+      if(!session.canReadPageFrame(window) || !session.isBrowserWindow(window))throw Error("Disposable page only.");
+      const origin=p.observation.slice(6);
+      const matcher=await PreviewScan.prepare(base,p.preview,reader,origin);
+      if(!admitted() || !await local.visualSourceCurrent(window) || !admitted())throw Error("Preview permission changed.");
+      const budget=Math.floor(p.timeout-(performance.now()-start));
+      if(budget<100)throw Error("No preview budget.");
+      const id=this.flows.start(window,origin,matcher.plan(budget),(tick,stop)=>
+        session.visualPageTick(window,mode,stop,{matcher,tick,preview:true}),cancel,"page-visual");
+      started=true;
+      this.retireWindow(window);this.needsRead.add(window);
+      const done=await this.flows.control(id,"wait",cancel);
+      const attempts=done.action_attempts;
+      // An internal deadline is not a revocation. Return the separately confirmed prefix,
+      // never an in-flight candidate, and suppress all text on a caller, mode or human stop.
+      const current=local===this.local && mode===this.getMode() && epoch===this.flowEpoch && session.canReadPageFrame(window) &&
+        !signal?.aborted && !job.signal.aborted;
+      const items=current?matcher.items.slice(0,done.verified_steps):[];
+      const ok=current && !cancel.aborted && done.outcome==="verified" && items.length===p.preview.rows.length && attempts.length===items.length && attempts.every(a=>a.outcome==="delivered");
+      const uncertain=attempts.some(a=>a.outcome==="unknown") || attempts.filter(a=>a.outcome==="delivered").length!==items.length;
+      return {...metrics(),outcome:ok?"verified":done.outcome==="verified"?"unknown":current && deadline.aborted && done.outcome==="cancelled"?"timed_out":done.outcome,
+        effect:uncertain?"unknown":items.length?ok?"applied":"partial":"not-applied",items,
+        action_attempts:attempts,frames:done.timeline?.frames??0};
+    } catch {
+      return {...metrics(),outcome:started?"unknown":cancel.aborted?cancel.reason?.name==="TimeoutError"?"timed_out":"cancelled":"refused",
+        effect:started?"unknown":"not-applied",items:[] as ScanItem[],action_attempts:[],frames:0};
+    } finally {
+      this.routes.delete(window);this.recognizing=undefined;
+    }
+  }
+
+  /** Only cached raw pixels. A semantic match may supply a single-use constraint, never input authority. */
+  async vision(raw: unknown, cwd: string, signal?: AbortSignal): Promise<VisionReport> {
+    if (!this.fast) throw new ComputerRequestError("Visual discovery needs the fast trial.");
+    const started = performance.now(), epoch = this.flowEpoch, mode = this.getMode();
+    const { observation, within, find } = visionRequest(raw);
+    const query = find === undefined ? undefined : parseFind(find);
+    const local = this.local;
+    if (!local || signal?.aborted) throw new ComputerRequestError("Read a local window first.");
+    const {window,source,png,valid}=this.visualSource(observation,local);
     const { session } = await this.route(cwd, {window_ref:window}, signal);
     const check = () => {
       if (epoch !== this.flowEpoch || mode !== this.getMode() || local !== this.local || session !== local || !valid() || signal?.aborted || this.flows.busy(window))

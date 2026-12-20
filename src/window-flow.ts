@@ -45,7 +45,9 @@ interface Scheduled { action?: WebAction; active?: true;
 interface Step extends Scheduled { before: UiCondition[]; expect: UiCondition }
 export interface FlowPlan<S = Step> { steps: S[]; timeout: number; interval: number; stable: number }
 export interface FlowTick<S = Step> { revision: string; phase: "ready" | "send" | "verify"; step: S; budget: number; locked?: Location }
-export interface FlowReply { state: "pending" | "matched" | "sent" | "stop" | "unknown"; reason?: string; attempt?: ActionAttempt; location?: Location; events?: RegionEvent[] }
+export interface FlowReply { state: "pending" | "matched" | "sent" | "stop" | "unknown"; reason?: string; attempt?: ActionAttempt; location?: Location; events?: RegionEvent[];
+  /** Private matcher evidence on a confirmed preview. Not an input point or caller option. */
+  nextReady?:Location }
 export type FlowWorker<S = Step> = (tick: FlowTick<S>, signal: AbortSignal) => Promise<FlowReply>;
 
 /** Validate and normalize every step before any window, observation or input is touched. */
@@ -121,6 +123,7 @@ export interface FlowReceipt {
   /** Last stable centre in the original displayed image, evidence only. */
   location?: Location;
 }
+const backendIsPreview=(r:FlowReceipt,s:Scheduled)=>r.backend==="page-visual" && s.action?.action==="click" && "index" in s && s.index===r.verified_steps;
 interface Job { window: string; abort: AbortController; receipt: FlowReceipt; started: number; done: Promise<void>;
   armed?: Promise<void>; arm?: () => void }
 
@@ -180,6 +183,7 @@ export class WindowFlows {
       return false;
     };
     try {
+      let carried:Location|undefined;
       for (const step of plan.steps) {
         const prepared = r.backend === "native" && plan.stable === 1 && step.readyHint;
         r.phase = !step.action ? "verify" : prepared ? "send" : "ready";
@@ -187,7 +191,13 @@ export class WindowFlows {
         // effect sample. Still take a fresh readiness sample and the final dispatch guard.
         let matches = step.routed && step.readyHint && r.phase==="ready" && plan.stable===2 &&
           (r.backend==="native"||r.backend==="browser") ? 1 : 0;
+        // The last verified image also contained the next unchanged preview label. It
+        // can replace ONE readiness sample, never the next live sample or dispatch frame.
         let locked: Location | undefined;
+        if(carried && r.phase==="ready" && plan.stable===2 && backendIsPreview(r,step)) {
+          matches=1;locked=carried;
+        }
+        carried=undefined;
         while (!expired()) {
           const sending = r.phase === "send";
           const frame = r.backend === "page-visual" ? revision : undefined;
@@ -236,6 +246,7 @@ export class WindowFlows {
           if (matches >= plan.stable) {
             if (locked) r.location = { ...locked };
             if (r.phase === "ready") { r.phase = "send"; continue; }
+            carried=reply.nextReady;
             note({kind:"verified"}); r.verified_steps++; break;
           }
           await delay(plan.interval, undefined, { signal });

@@ -15,14 +15,15 @@ import { nativeIntent } from "../fixtures/route-intent.ts";
 
 const semantic=process.env.LIVE_SEMANTIC==="1";
 const routed=process.env.LIVE_ROUTE==="1";
-const enabled=process.platform==="win32" && process.env.LIVE_MACHINE==="local" && (process.env.LIVE_SHAPE==="1" || semantic || routed);
+const scanning=process.env.LIVE_SCAN_NATIVE==="1";
+const enabled=process.platform==="win32" && process.env.LIVE_MACHINE==="local" && (process.env.LIVE_SHAPE==="1" || semantic || routed || scanning);
 const within={x:12,y:80,width:736,height:220}, anchor={x:22,y:22,width:46,height:28};
 const expectLamp={x:630,y:326,width:60,height:24,match:"#32CD32"};
 const now=()=>Math.round(performance.now()*10)/10;
 
 // The scene has no child controls. Only the original left-hand plus is identified by the caller.
 // The fixture journal is used for test setup and after-the-fact evidence, never for target decisions.
-test.skipIf(!enabled)("SAFE WinForms: discover a drawn control, track rescaling and verify one active click",async()=>{
+test.skipIf(!enabled)(scanning?"SAFE WinForms: read two painted columns, no input":"SAFE WinForms: discover a drawn control, track rescaling and verify one active click",async()=>{
   const rt=await findBundledRuntime(),human=new HumanStop(),mode=()=>"safe" as const;
   await mkdir(".tmp",{recursive:true}); const cwd=await mkdtemp(resolve(".tmp/shape-"));
   const title=`V11 local pixel test ${Date.now()}`,exe=join(cwd,"ShapeWindow.exe");
@@ -52,6 +53,7 @@ test.skipIf(!enabled)("SAFE WinForms: discover a drawn control, track rescaling 
     if(t.window_id!==hwnd || (name!=="release_window"&&t.pid!==child?.pid) || !["claim_window","release_window","get_window_state","get_window_control_state","manage_window","click"].includes(name) ||
       (name==="manage_window"&&(!claimed||tracking||args.operation!=="focus"||human.stopped))){blocked=true;throw Error("Unexpected window or command");}
     if(name==="click"){
+      if(scanning)throw Error("No input permitted in scan fixture");
       const {x,y}=args;
       if(!claimed||!tracking||clicks||human.stopped||!args.capture_id||args.capture_id!==latest||args.delivery_mode!=="foreground"||
         typeof x!=="number"||typeof y!=="number"||x<within.x||y<within.y||x>=within.x+within.width||y>=within.y+within.height){blocked=true;throw Error("Invalid or repeated lab input");}
@@ -73,12 +75,40 @@ test.skipIf(!enabled)("SAFE WinForms: discover a drawn control, track rescaling 
   try{
     await promisify(execFile)(join(process.env.SystemRoot!,"Microsoft.NET","Framework64","v4.0.30319","csc.exe"),
       ["/nologo","/target:winexe",`/out:${exe}`,resolve("test/fixtures/ShapeWindow.cs")],{windowsHide:true});
-    await s.beginDesktopActivity("Check a moving plus on a disposable test form");
+    await s.beginDesktopActivity(scanning?"Read a temporary list without input":"Check a moving plus on a disposable test form");
     const openAt=now();
     const open=await r.perform(at("computer:machine/local"),cwd,JSON.stringify({action:"open",app:title}));
     if(routed)console.log("ROUTE-OPEN",JSON.stringify({kind:"painted",elapsed_ms:+(now()-openAt).toFixed(1)}));
     expect(open.details).toMatchObject({mode:"safe",status:"observed",target:{pid:child!.pid,window_id:hwnd}});expect(claimed).toBe(true);
     const win=at("computer:window/"+open.details.window_ref);
+    if(scanning){
+      child!.stdin!.write("scan 0\n");
+      for(let j=0;j<90&&!events.some(e=>e.name==="armed");j++)await sleep(10);
+      expect(events[0]?.name).toBe("armed");await sleep(100);
+      const wanted=["Atlas","Maple","River","Cedar","Delta","Stone","Cloud","Forest","Camera","Robot"];
+      const grid=[20,385].map(x=>({x:x+3,y:77,width:330,height:38,stride_y:48,count:5}));
+      const individual=grid.flatMap(({stride_y,count,...b})=>Array.from({length:count},(_,i)=>[{...b,y:b.y+i*stride_y}]));
+      const count=process.env.LIVE_SCAN_QUICK==="1"?2:7;
+      let prior="";tracking=true;
+      for(let i=0;i<count;i++){
+        const t=now(),view=(await r.read(win,cwd,["image",'capture:{"maxLongEdge":960,"scale":1}']))!;
+        const readMs=+(now()-t).toFixed(1),observation=r.shorten("computer:observation/"+view.details.observation_id);
+        expect(view.details.captured).toEqual({image:true,ui:false});
+        if(prior)await expect(r.scan({observation:prior,language:"en-US",regions:grid},cwd)).rejects.toThrow();
+        prior=observation;
+        for(const batch of i%2?[false,true]:[true,false]){
+          const start=now(),texts:string[]=[];let calls=0,ocr=0;
+          for(const regions of batch?[grid]:individual){
+            const result=await r.scan({observation,language:"en-US",regions},cwd);
+            expect(result.outcome).toBe("observed");expect(result.action_attempts).toHaveLength(0);
+            texts.push(...result.items.map(it=>it.text));calls+=result.ocr_calls;ocr+=result.ocr_ms;
+          }
+          console.log("SCAN-WIN",JSON.stringify({i,batch,readMs,ms:+(now()-start).toFixed(1),calls,ocr,texts,shots,walks,clicks}));
+          expect(texts).toEqual(wanted);expect(shots).toBe(i+1);expect(walks+clicks).toBe(0);expect(human.stopped).toBe(false);
+        }
+      }
+      expect(events.map(e=>e.name)).toEqual(["armed"]);expect(blocked).toBe(false);return;
+    }
     const state=(await r.read(win,cwd,["state"]))!;
     // Explicit fixture setup before the baseline. The product must never focus a window to satisfy the guard.
     if(!(state.details.state?.state as {foreground_at_target?:boolean})?.foreground_at_target)

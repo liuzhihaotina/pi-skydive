@@ -16,6 +16,17 @@ test("count nested computer tools, not the parent script, and measure the union 
   expect(output).not.toContain("nested-");
 });
 
+test("gap totals exclude lead-in, overlap, trailing time and unfinished work",()=>{
+  let t=2;const meter=new ComputerStats(()=>t);meter.start();
+  t=14;meter.begin("a","computer_read");t=20;meter.begin("b","computer_scan");
+  t=23;meter.end("b",false);t=40;meter.end("a",false);
+  t=48;meter.begin("c","computer_scan");t=50;meter.end("c",false);
+  t=74;meter.begin("d","computer_read");t=80;meter.settle(true);
+  expect(meter.report()).toContain("2 reads, 2 scans; 2 between-tool gaps totalling 32 ms (longest 24 ms)");
+  meter.start();t=93;meter.begin("z","computer_read");t=96;meter.end("z",false);t=146;meter.settle(false);
+  expect(meter.report()).toContain("1 reads, 0 scans; 0 between-tool gaps totalling 0 ms");
+});
+
 test("abort is not completion; no provider hook is not an inference count of zero",()=>{
   const r=new ComputerStats();r.start();r.begin("x","computer_read");r.settle(true);
   expect(r.report()).toContain("aborted");expect(r.report()).toContain("1 unfinished");expect(r.report()).toContain("not exposed");

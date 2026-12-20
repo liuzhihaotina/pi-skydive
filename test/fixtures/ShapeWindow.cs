@@ -113,7 +113,12 @@ class ShapeWindow : Form {
         g.FillRectangle(Brushes.White,18,16,56,40);
         g.FillRectangle(arrived&&kind=="anchor"?Brushes.Orange:Brushes.Black,18,16,28,40);
         g.FillRectangle(Brushes.SlateGray,12,70,735,1);
-        if (kind=="route") {
+        if (kind=="scan") {
+            // Only the two columns are OCR targets. Outside text and the animation are not.
+            g.DrawString("PRIVATE OUTSIDE TEST",Font,Brushes.White,96,22);
+            string[] names={"Atlas","Maple","River","Cedar","Delta","Stone","Cloud","Forest","Camera","Robot"};
+            for(int i=0;i<10;i++) Card(g,new Rectangle(20+365*(i/5),74+48*(i%5),336,44),names[i],false);
+        } else if (kind=="route") {
             g.DrawString("V13  /  Painted search",Font,Brushes.White,96,22);
             target=new Rectangle(224+(trial*29)%90,134,158,56);
             Card(g,target,"Search",trial%2==1);

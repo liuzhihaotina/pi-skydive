@@ -962,7 +962,7 @@ async function capturePageFrame() {
 }
 
 /** Check the exact capture immediately before any mouse or keyboard input, on the browser worker. */
-async function clickPageFrame(action: WebAction & { frameId?: string }, visual?: AbortSignal, relocated = false, routed = false) {
+async function clickPageFrame(action: WebAction & { frameId?: string }, visual?: AbortSignal, relocated = false, routed = false, preview = false) {
   const frame = pageFrame, tab = active;
   const stale = () => Error('This page-image frame is no longer current for this browser tab. Read the window with page-image again. Nothing was sent.');
   if (!frame || frame.spent || frame.frame.id !== action.frameId || !tab || frame.tab !== tab) throw stale();
@@ -983,6 +983,19 @@ async function clickPageFrame(action: WebAction & { frameId?: string }, visual?:
       return targets.length===1 && document.elementFromPoint(x,y)===targets[0] &&
         !document.querySelector('button,input,textarea,select,a[href],iframe,object,embed,[role],[contenteditable],[tabindex]');
     },point))!==true) return {state:"stop",reason:"Routed canvas is no longer alone or unobscured."};
+    // A matching image is not sufficient: an invisible link or form could intercept the click.
+    // Safety veto only. No page text, selector-derived coordinates or scripted input.
+    if (preview && (!relocated || page.frames().length!==1 || await pageBlocked(tab) || await untilDialog(tab,page.evaluate(({x,y})=>{
+      const hit=document.elementFromPoint(x,y);
+      if(!hit || hit.closest('form,a,area,label,[contenteditable],[inert],[aria-disabled="true"],[aria-haspopup]'))return false;
+      const target=hit.closest('button,canvas');
+      if(!target || (target instanceof HTMLButtonElement && (target.type!=="button" || target.form || target.matches(':disabled'))))return false;
+      if(target.tagName!=="CANVAS" && !(target instanceof HTMLButtonElement))return false;
+      for(let e:Element|null=target;e;e=e.parentElement){
+        const s=getComputedStyle(e);if(s.visibility!=="visible" || Number(s.opacity)!==1 || s.pointerEvents==="none")return false;
+      }
+      return true;
+    },point))!==true))return {state:"stop",reason:"Preview no longer on an eligible surface."};
     if (visual.aborted || !frame.revision || flowRevision() !== frame.revision) throw stale();
     if (relocated && performance.now() - frame.capturedAt > 250)
       return { state:"stop", reason:"Relocated target expired before dispatch." };
@@ -1002,7 +1015,7 @@ async function clickPageFrame(action: WebAction & { frameId?: string }, visual?:
 
 /** Each visual tick inherits the original page frame's tab, document and exact scroll/zoom geometry.
  * Only the most recent fresh frame may be clicked, once. No locator, page history or snapshot read. */
-async function visualFrame(args: { origin:string; frameId?:string; point?:{ x:number; y:number }; relocated?:boolean; routed?:boolean }, signal: AbortSignal) {
+async function visualFrame(args: { origin:string; frameId?:string; point?:{ x:number; y:number }; relocated?:boolean; routed?:boolean; preview?:boolean }, signal: AbortSignal) {
   const prior = pageFrame;
   const stop = () => ({ state:"stop", reason:"The page, viewport or visual frame changed." });
   if (!prior?.revision || prior.origin !== args.origin || prior.tab !== active || signal.aborted ||
@@ -1012,7 +1025,7 @@ async function visualFrame(args: { origin:string; frameId?:string; point?:{ x:nu
     return clickPageFrame({ action:"timeline", frameId:args.frameId, events:[
       { type:"move", at_ms:0, x:args.point.x, y:args.point.y },
       { type:"button_down", at_ms:0, button:"left" }, { type:"button_up", at_ms:0, button:"left" },
-    ] }, signal, args.relocated, args.routed);
+    ] }, signal, args.relocated, args.routed, args.preview);
   }
   const shot = await capturePageFrame();
   const fresh = pageFrame;
