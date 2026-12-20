@@ -54,6 +54,16 @@ test.skipIf(process.env.LIVE_MACHINE !== "local" || process.env.LIVE_VISUAL_FLOW
         const done=await tools.computer_flow({action:'wait',id:start.id});
         if(done.outcome!=='verified'||done.backend!=='page-visual'||done.action_attempts.length!==1)throw Error('Result: '+done.text);
         text('Visual click verified in '+done.elapsed_ms+' ms / '+done.samples+' samples.');
+        if (${process.env.LIVE_MONITOR === "1"}) {
+          const again=await tools.computer_read({path:opened.window,views:['page-image']});
+          const obs=/frame:[a-zA-Z0-9_-]+/.exec(body(again));
+          if(!obs)throw Error('No second frame');
+          const observer=await tools.computer_flow({action:'start',observation:obs[0],observe:{regions:[{x:x(.65),y:y(.4),width:40,height:30}],until:'cancel'}});
+          if(observer.outcome!=='running'||observer.timeline?.first_frame_ms===undefined)throw Error('Monitor not armed: '+observer.text);
+          const final=await tools.computer_flow({action:'cancel',id:observer.id});
+          if(final.outcome!=='cancelled'||final.action_attempts.length!==0)throw Error('Monitor did not cancel');
+          text('Read-only monitor armed and cancelled.');
+        }
       }finally{await tools.computer_session({action:'end'});await closeAll();}`;
     const run=await new PiIntegrationTest({testName:"page-visual",artifactsDir:testArtifactsDir(import.meta.filename),cwd,transport:"rpc",timeoutMs:90000,
       piCommand:process.env.PI_COMPUTER_PI_COMMAND,environment:{PI_CODING_AGENT_DIR:agent,PI_COMPUTER_USE_FAST:"1"},
@@ -64,7 +74,8 @@ test.skipIf(process.env.LIVE_MACHINE !== "local" || process.env.LIVE_VISUAL_FLOW
     const report=getToolResultText(run,"chart");
     expect(getToolExecution(run,"chart").isError, report.slice(0,550)).toBe(false);
     const calls=nestedCalls(getToolExecutions(run),"chart");
-    expect(calls.filter(c=>c.name==="computer_flow").map(c=>c.computer.outcome)).toEqual(["running","verified"]);
+    expect(calls.filter(c=>c.name==="computer_flow").map(c=>c.computer.outcome)).toEqual(process.env.LIVE_MONITOR === "1"
+      ? ["running","verified","running","cancelled"] : ["running","verified"]);
     expect(journal).toEqual(["/hit"]);
     expect(calls.find(c=>c.name==="computer_delete")?.computer.status).toBe("closed");
     console.log(report.split("\n")[0]);

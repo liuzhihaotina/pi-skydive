@@ -8,6 +8,8 @@ import { browserAttempt, nativeAttempt, type ActionAttempt } from "./action-atte
 import { validateWait, type UiCondition } from "./ui-conditions.ts";
 import { validateWebAction, type WebAction } from "./web-browser.ts";
 import { visualSchema, visualSteps, type VisualSpec, type VisualStep } from "./visual-flow.ts";
+import type { Location } from "./visual-locator.ts";
+import { appendEvent, newTimeline, observeSchema, type EventDetail, type ObserveSpec, type RegionEvent, type Timeline } from "./visual-memory.ts";
 
 // A plan names controls, never coordinates, snapshot-local refs, page code or arbitrary keyboard shortcuts.
 const name = Type.String({ minLength: 1, maxLength: 256 });
@@ -25,6 +27,8 @@ export const flowParameters = Type.Object({
   observation: Type.Optional(Type.String({ minLength: 1, description: "run/start: latest DOM or ui/full observation for steps. For visual use a Windows image observation address or frame:<id> from a disposable browser page-image." })),
   steps: Type.Optional(Type.Array(step, { minItems: 1, maxItems: 6 })),
   visual: Type.Optional(visualSchema),
+  observe: Type.Optional(observeSchema),
+  after: Type.Optional(Type.Integer({minimum:0,maximum:1000000,description:"status/wait: return only timeline events newer than this sequence number."})),
   timeout_ms: Type.Optional(Type.Integer({ minimum: 100, maximum: 30000, description: "Total run/start budget; default 5000." })),
   interval_ms: Type.Optional(Type.Integer({ minimum: 50, maximum: 1000, description: "Local sample interval; default 60." })),
   stable: Type.Optional(Type.Integer({ minimum: 1, maximum: 5, description: "Consecutive matching samples per check; default 1. Use 2 for transient states." })),
@@ -36,21 +40,29 @@ interface Scheduled { action?: WebAction;
   readyHint?: boolean }
 interface Step extends Scheduled { before: UiCondition[]; expect: UiCondition }
 export interface FlowPlan<S = Step> { steps: S[]; timeout: number; interval: number; stable: number }
-export interface FlowTick<S = Step> { revision: string; phase: "ready" | "send" | "verify"; step: S; budget: number }
-export interface FlowReply { state: "pending" | "matched" | "sent" | "stop" | "unknown"; reason?: string; attempt?: ActionAttempt }
+export interface FlowTick<S = Step> { revision: string; phase: "ready" | "send" | "verify"; step: S; budget: number; locked?: Location }
+export interface FlowReply { state: "pending" | "matched" | "sent" | "stop" | "unknown"; reason?: string; attempt?: ActionAttempt; location?: Location; events?: RegionEvent[] }
 export type FlowWorker<S = Step> = (tick: FlowTick<S>, signal: AbortSignal) => Promise<FlowReply>;
 
 /** Validate and normalize every step before any window, observation or input is touched. */
-export function flowRequest(raw: unknown): { id: string; action: "status" | "wait" | "cancel" } |
+export function flowRequest(raw: unknown): { id: string; action: "status" | "wait" | "cancel"; after?: number } |
+  { observation: string; action: "run" | "start"; observe: ObserveSpec; stable:number; monitorPlan: FlowPlan<{}> } |
   { observation: string; action: "run" | "start"; visual: VisualSpec; pixelPlan: FlowPlan<VisualStep> } |
   { observation: string; action: "run" | "start"; plan: FlowPlan } {
   if (!Value.Check(flowParameters, raw)) throw Error("Invalid computer_flow fields or limits. Use 1..6 steps and a total timeout of 100..30000 ms.");
   const p = raw as FlowRequest;
   if (p.action !== "start" && p.action !== "run") {
-    if (!p.id || Object.keys(p).some(k => k !== "action" && k !== "id")) throw Error("status, wait and cancel take only a flow id.");
-    return { id: p.id, action: p.action };
+    if (!p.id || Object.keys(p).some(k => k !== "action" && k !== "id" && !(k === "after" && p.action !== "cancel")))
+      throw Error("Give the flow id. Only status and wait optionally take after.");
+    return { id: p.id, action: p.action, ...(p.after !== undefined ? {after:p.after} : {}) };
   }
-  if (!p.observation || p.id !== undefined || !!p.steps === !!p.visual) throw Error("run/start need an observation and either steps or visual, not both.");
+  if (!p.observation || p.id !== undefined || p.after !== undefined || [p.steps,p.visual,p.observe].filter(Boolean).length !== 1)
+    throw Error("run/start need an observation and exactly one of steps, visual or observe.");
+  if (p.observe) {
+    if (p.stable === 1) throw Error("Background observation needs at least two consecutive frames.");
+    return { action:p.action, observation:p.observation, observe:structuredClone(p.observe), stable:p.stable ?? 2,
+      monitorPlan:{steps:[{}], timeout:p.timeout_ms ?? 5000, interval:p.interval_ms ?? 60, stable:1} };
+  }
   if (p.visual) {
     const visual = structuredClone(p.visual);
     if (p.stable === 1) throw Error("Visual checks need at least two consecutive matches.");
@@ -93,12 +105,16 @@ export function flowRequest(raw: unknown): { id: string; action: "status" | "wai
 }
 
 export interface FlowReceipt {
-  backend: "browser" | "native" | "visual" | "page-visual";
+  backend: "browser" | "native" | "visual" | "page-visual" | "monitor" | "page-monitor";
+  timeline?: Timeline;
   id: string; outcome: "running" | "verified" | "stopped" | "cancelled" | "timed_out" | "unknown";
   phase: FlowTick["phase"]; verified_steps: number; total: number; samples: number; elapsed_ms: number;
   action_attempts: ActionAttempt[]; reason?: string;
+  /** Last stable centre in the original displayed image, evidence only. */
+  location?: Location;
 }
-interface Job { window: string; abort: AbortController; receipt: FlowReceipt; started: number; done: Promise<void> }
+interface Job { window: string; abort: AbortController; receipt: FlowReceipt; started: number; done: Promise<void>;
+  armed?: Promise<void>; arm?: () => void }
 
 /** The deadline also covers time queued behind a different operation. A cancelled queue entry drains
  * without dispatch, and any input already in flight remains uncertain. */
@@ -128,7 +144,11 @@ export class WindowFlows {
     const id = randomUUID();
     const receipt: FlowReceipt = { id, backend, outcome: "running", phase: "ready", verified_steps: 0, total: plan.steps.length,
       samples: 0, elapsed_ms: 0, action_attempts: [] };
+    if (backend !== "native" && backend !== "browser") receipt.timeline = newTimeline();
     const job: Job = { window, receipt, started: Date.now(), abort: new AbortController(), done: Promise.resolve() };
+    // A monitor must not claim it is watching during companion startup. A failure, timeout or human
+    // stop before the first sample also releases the waiter with the actual terminal receipt.
+    if (backend === "monitor" || backend === "page-monitor") job.armed = new Promise(resolve => { job.arm = resolve; });
     this.jobs.set(id, job);
     job.done = this.execute(job, revision, plan, worker, signal);
     return id;
@@ -137,7 +157,12 @@ export class WindowFlows {
     const r = job.receipt, start = performance.now(), deadline = start + plan.timeout;
     const timer = setTimeout(() => job.abort.abort("timeout"), plan.timeout);
     const signal = caller ? AbortSignal.any([caller, job.abort.signal]) : job.abort.signal;
-    const stop = (outcome: FlowReceipt["outcome"], reason: string) => { r.outcome = outcome; r.reason = reason; };
+    const note = (event: EventDetail) => {
+      if (r.timeline) appendEvent(r.timeline, { ...event, step:r.verified_steps+1, ms:Math.round(performance.now()-start) });
+    };
+    const stop = (outcome: "cancelled" | "timed_out" | "stopped" | "unknown", reason: string) => {
+      r.outcome = outcome; r.reason = reason; note({kind:outcome});
+    };
     const expired = () => {
       if (signal.aborted || performance.now() >= deadline) {
         const late = signal.reason === "timeout" || performance.now() >= deadline;
@@ -150,7 +175,7 @@ export class WindowFlows {
       for (const step of plan.steps) {
         const prepared = r.backend === "native" && plan.stable === 1 && step.readyHint;
         r.phase = !step.action ? "verify" : prepared ? "send" : "ready";
-        let matches = 0;
+        let matches = 0, locked: Location | undefined;
         while (!expired()) {
           const sending = r.phase === "send";
           const frame = r.backend === "page-visual" ? revision : undefined;
@@ -159,7 +184,23 @@ export class WindowFlows {
             : r.backend === "native" ? nativeAttempt(r.verified_steps, "semantic_action", {})
             : { ...browserAttempt(step.action!, frame, "unknown"), step: r.verified_steps };
           if (attempt) r.action_attempts.push(attempt); else r.samples++;
-          const reply = await boundedTick(worker, { revision, step, phase: r.phase, budget: Math.max(1, Math.floor(deadline - performance.now())) }, signal);
+          const reply = await boundedTick(worker, { revision, step, phase: r.phase, ...(sending && locked ? { locked } : {}),
+            budget: Math.max(1, Math.floor(deadline - performance.now())) }, signal);
+          if (r.timeline && (reply.events || !job.armed)) {
+            const log = r.timeline, before = log.latest;
+            log.frames++;
+            if (reply.events && job.arm) {
+              log.first_frame_ms = Math.round(performance.now()-start);
+              job.arm(); job.arm = undefined;
+            }
+            for (const event of reply.events ?? []) note(event);
+            if (reply.location && (!locked || locked.x !== reply.location.x || locked.y !== reply.location.y))
+              note({kind:locked ? "moving" : "located", ...reply.location});
+            if (reply.state === "pending" && locked) note({kind:"lost"});
+            if (reply.state === "matched" && !matches && !reply.location && !reply.events) note({kind:"ready"});
+            if (reply.state === "sent") note({kind:"sent"});
+            if (log.latest !== before || reply.state === "stop" || reply.state === "unknown") log.keyframes++;
+          }
           if (attempt && reply.attempt) Object.assign(attempt, reply.attempt, { step: r.verified_steps });
           if (reply.state === "unknown") return stop("unknown", reply.reason ?? "Uncertain application state.");
           if (reply.state === "stop") {
@@ -171,15 +212,19 @@ export class WindowFlows {
             if (r.backend === "browser" || r.backend === "page-visual") Object.assign(attempt!, browserAttempt(step.action!, frame, "delivered"), { step: r.verified_steps });
             else if (attempt?.outcome !== "delivered" || (r.backend === "visual" ? attempt.observed_delivery !== "background" : attempt.observed_route !== "native_uia"))
               return stop("unknown", "No confirmed background dispatch.");
-            r.phase = "verify"; matches = 0;
+            r.phase = "verify"; matches = 0; locked = undefined;
             continue;
           }
           if (expired()) return;
           if (reply.state !== "matched" && reply.state !== "pending") return stop("unknown", "Invalid observation.");
+          // A moving candidate is not a stable target, even if the template matches every frame.
+          if (locked?.x !== reply.location?.x || locked?.y !== reply.location?.y) matches = 0;
+          locked = reply.state === "matched" ? reply.location : undefined;
           matches = reply.state === "matched" ? matches + 1 : 0;
           if (matches >= plan.stable) {
+            if (locked) r.location = { ...locked };
             if (r.phase === "ready") { r.phase = "send"; continue; }
-            r.verified_steps++; break;
+            note({kind:"verified"}); r.verified_steps++; break;
           }
           await delay(plan.interval, undefined, { signal });
         }
@@ -191,18 +236,20 @@ export class WindowFlows {
       else if (!expired()) stop("unknown", "Window observation failed.");
     } finally {
       clearTimeout(timer); r.elapsed_ms = Math.round(performance.now() - start);
+      job.arm?.(); job.arm = undefined;
     }
   }
-  async control(id: string, action: "status" | "wait" | "cancel", signal?: AbortSignal): Promise<FlowReceipt> {
+  async control(id: string, action: "status" | "wait" | "cancel" | "armed", signal?: AbortSignal, after = 0): Promise<FlowReceipt> {
     const job = this.jobs.get(id);
     if (!job) throw Error("Unknown or expired flow id for this session.");
     const cancel = () => job.abort.abort("cancel");
-    if (action === "cancel" || (action === "wait" && signal?.aborted)) cancel();
+    if (action === "cancel" || (action !== "status" && signal?.aborted)) cancel();
     if (action !== "status") {
       signal?.addEventListener("abort", cancel, { once: true });
-      try { await job.done; } finally { signal?.removeEventListener("abort", cancel); }
+      try { await (action === "armed" ? job.armed : job.done); } finally { signal?.removeEventListener("abort", cancel); }
     }
     const receipt = structuredClone(job.receipt);
+    if (receipt.timeline && after > 0) receipt.timeline.events = receipt.timeline.events.filter(e => e.seq > after);
     if (receipt.outcome === "running") receipt.elapsed_ms = Math.max(0, Date.now() - job.started);
     return receipt;
   }

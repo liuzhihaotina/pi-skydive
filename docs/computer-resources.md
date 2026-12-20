@@ -130,7 +130,7 @@ Example for the disposable `FlowWindow` fixture (replace the observation address
 }
 ```
 
-### Fixed-region visual flows (fast trial only)
+### Visual flows (fast trial only)
 
 For a known low-risk visual state without reliable controls, pass `visual` **instead of** top-level `steps`. Do not switch to this route after a refusal, unknown outcome or a user stop. Never use it for credentials, messages, purchases, deletion or other sensitive operations. Pixels cannot identify the meaning of a button or prove an app-level effect.
 
@@ -156,6 +156,30 @@ Example for the local Windows chart only (replace the observation and remeasure 
 ```
 
 Use `wait` with the returned job id in the same turn. Check `verified_steps` and `action_attempts`; if incomplete or uncertain, inspect the window before deciding. Do not submit the plan a second time. A `verified` visual result means only that the requested pixel conditions held.
+
+#### Reacquire a displaced target (opt in)
+
+A distinctive `same` template can be searched locally rather than tested only at the old point. On `visual.steps[].when` for a `click` or the `expect` of a read-only `wait`, add `search_px` (1–96 shown pixels on each axis). The template is the exact rectangle of the original raw image. Use a 12–64 px rectangle per side with detail in both axes, at least 95% match and at most 32 per-channel tolerance. Optional `min_shift_px` requires at least that much displacement along one axis. Do not include changing background. The search margin must exclude the fixed anchor and, for clicks, the result area.
+
+Example trigger in a previously inspected, non-sensitive chart:
+
+```json
+{"x":317,"y":272,"width":46,"height":46,"match":"same","percent":95,"tolerance":32,"search_px":90,"min_shift_px":20}
+```
+
+The CPU matcher tries integer translations, not resizing, semantic identification or motion prediction. On scaling artifacts it checks marginal pixel differences with a small smoothing kernel; the centre must match without smoothing. Competing matches, a flat template or a search beyond the work budget never grant input. The same centre must recur for the required consecutive frames. A new dispatch frame must confirm that position and the application guards. Relocated input expires after a 250 ms admission budget (native: from final capture request; browser: from screenshot return). A lost or moving target is not chased during input. Use ordinary control identities instead when available.
+
+#### Read-only background event memory
+
+Use `computer_flow` with **one** of `observe`, `visual`, or `steps`. `observe` takes a fresh native `image` observation or a disposable browser `frame:<id>`. It never sends input. `start` acknowledges only after the first validated sample or a terminal failure; check `outcome` and `timeline.first_frame_ms`. While it runs, do independent work, then `wait` or `cancel` in this turn. Windows uses a separate capture driver without a UI walk. The browser uses the frame-bound page worker. These monitors reserve their target window. After a monitor or a relocation flow, Read the window again (image/full or DOM/page-image as appropriate) before input. Event coordinates and old frames are never input authority.
+
+```json
+{"action":"start","observation":"computer:local/o2ab","timeout_ms":8000,"observe":{"regions":[{"x":100,"y":120,"width":60,"height":40}],"until":"returned"}}
+```
+
+- Watch 1–4 named-by-index patches (8–256 px per side) of the original image. Only the selected pixels affect events. Continuous capture still requests the entire bounded window or page image. The `percent` threshold defaults to 5% of a region changing by more than 24 in any RGB channel. `stable` defaults to 2 and accepts 2–5 samples. `until` is `settled` (any significant change then stability), `returned` (change, return to baseline and stability), or `cancel` (until cancellation or the time limit). Sampling is best effort, so an event shorter than a sample interval may be missed.
+- A timeline reports sample counts, selected key frames and compact, timestamped state transitions. A changed area is compared to the original, not interpreted as text or semantic success. `mean_rgb` is an area average, not a claim about a specific object. Only the last 12 events per job are retained. Use `status` or `wait` with `after` set to the previous `timeline.latest` for only new events. `dropped` counts evictions. No monitor screenshots, OCR or captions are written to disk or returned to the model.
+- Monitors never start a model turn, cancel a model's ongoing reasoning or issue a follow-up action. No human stop, dialog, changed geometry or failed input should be bypassed by switching routes. Use only explicitly authorized, non-sensitive regions.
 
 ## Work apart from the human's desktop
 

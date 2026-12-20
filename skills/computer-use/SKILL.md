@@ -46,7 +46,11 @@ For a series of actions, use `computer_session` to begin on the host machine bef
 
 For fixed, unambiguous visual regions in the fast trial, prefer `computer_flow` with `visual` instead of ordinary `steps`. Use a fresh `image` observation on a session-opened local Windows app, or `frame:<id>` from `page-image` on a disposable local browser. Use `wait` on a patch first when unsure. For input require an unchanged high-contrast anchor separate from the trigger and result, and an explicit expected visual state. Only click the centre of a known trigger; `space` is Windows-only. Never use visual flows for sensitive inputs or to work around a refusal. Verify the actual application result independently. A changed patch alone cannot prove success.
 
-To react to something moving, loop in Codemode:
+For a small translation of the same distinctive tile, use `match:"same"` and `search_px` (1–96) on the visual wait or click trigger. Use a tight 12–64 px template with edges on both axes and a separate stable anchor. Only a unique target at rest may be clicked. Do not chase a moving target, resolve ambiguity by guessing, or use event coordinates as new authority.
+
+For a transient indicator or a loading region, use `computer_flow` with `observe:{regions:[{x,y,width,height}],until:"settled"}` instead of `visual` or `steps`. Use `returned` to catch a flash that disappears. `start` arms a bounded, read-only monitor. Do independent work then `wait` by id; read only new timeline events with `after` if needed. Do not poll from the model. Read the window again after monitoring or relocation. Event summaries describe pixels, not the meaning of messages.
+
+For motion that needs a new decision, use a bounded Codemode loop:
 
 - Read a small `image` overview (`maxLongEdge` 640) each turn and send one input per turn.
 - Decide with pixel checks; use `models.classify` only when they cannot decide. Each classifier call is a paid model call, and its answer is a judgement about pixels, not the app's state.

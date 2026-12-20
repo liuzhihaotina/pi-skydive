@@ -4,6 +4,7 @@ import { StringEnum } from "./string-enum.ts";
 import { decodeFrame, type PixelBox, type PixelFrame } from "./pixel-diff.ts";
 import { screenRect } from "./highlight-geometry.ts";
 import { shellDesktop } from "./shell-desktop.ts";
+import { LocalTemplate } from "./visual-locator.ts";
 import type { Action, ComputerResult, WindowFrame, WindowTarget } from "./session.ts";
 import type { FlowReply, FlowTick } from "./window-flow.ts";
 import type { WebAction } from "./web-browser.ts";
@@ -13,6 +14,8 @@ const side = Type.Integer({ minimum: 8, maximum: 256 });
 const box = { x: origin, y: origin, width: side, height: side };
 const rule = Type.Object({ ...box,
   match: Type.String({ pattern: "^(same|changed|#[0-9a-fA-F]{6})$", description: "same = original patch, changed = wait only, or #RRGGBB. Use the shown image pixels, not screen or CSS coordinates." }),
+  search_px: Type.Optional(Type.Integer({ minimum: 1, maximum: 96, description: "Opt-in radius around a distinctive same patch (12..64 pixels per side). Only wait or click trigger. Ambiguity stops." })),
+  min_shift_px: Type.Optional(Type.Integer({ minimum: 1, maximum: 96, description: "Optional minimum displacement on either axis. Requires search_px." })),
   tolerance: Type.Optional(Type.Integer({ minimum: 0, maximum: 40, description: "Maximum per-channel deviation, default 18." })),
   percent: Type.Optional(Type.Integer({ minimum: 5, maximum: 100, description: "Minimum matching area. Defaults: color 90%, same 98%, changed 15%." })),
 }, { additionalProperties: false });
@@ -28,6 +31,9 @@ export interface VisualStep { action?: WebAction; when?: Rule; expect: Rule }
 /** Validate the entire plan before consuming any observation. No arbitrary keys or unconstrained points. */
 export function visualSteps(spec: VisualSpec): VisualStep[] {
   const validate = (r: Rule, readOnly: boolean) => {
+    if (r.min_shift_px !== undefined && (!r.search_px || r.min_shift_px > r.search_px)) throw Error("min_shift_px needs a sufficient search_px radius.");
+    if (r.search_px && (r.match !== "same" || Math.min(r.width,r.height) < 12 || Math.max(r.width,r.height) > 64 || (r.percent ?? 98) < 95 || (r.tolerance ?? 18) > 32))
+      throw Error("Local search needs same, a 12..64 px template, percent >=95 and tolerance <=32.");
     if (r.match === "changed" && !readOnly) throw Error("changed is only a wait condition, never a trigger or input postcondition.");
     if (r.match !== "changed" && r.percent !== undefined && r.percent < (r.match === "same" ? 90 : 70))
       throw Error("Use at least 90% for a reference patch or 70% for a color.");
@@ -39,6 +45,7 @@ export function visualSteps(spec: VisualSpec): VisualStep[] {
       return { expect: s.expect };
     }
     if (!spec.anchor || !s.when) throw Error("Visual input needs a fixed anchor and a when condition.");
+    if (s.expect.search_px || (s.when.search_px && s.action !== "click")) throw Error("Relocation is only for a wait or click trigger. Keep the result fixed.");
     validate(s.when, false);
     if (isDeepStrictEqual(s.when, s.expect)) throw Error("An input must have a different expected state.");
     return { action: s.action === "click" ? { action: "click" } : { action: "press", key: "Space" }, when: s.when, expect: s.expect };
@@ -50,13 +57,19 @@ function layout(view: ComputerResult, target: WindowTarget, frame?: WindowFrame)
   if (!s || view.details.status !== "observed" || !id || id !== frame?.observation_id || !captured?.image || captured.ui || granularity !== "image" ||
       s.pid !== target.pid || s.window_id !== target.window_id || typeof s.window_title !== "string" || typeof s.capture_id !== "string" || !s.capture_id)
     throw Error("A current, capture-bound Windows image Read is required.");
+  return captureLayout(s, target, frame.size);
+}
+
+/** Compare metadata only. Frames from an observer never become observations with input authority. */
+export function captureLayout(s: Record<string, unknown>, target: WindowTarget, size: WindowFrame["size"]) {
+  if (s.pid !== target.pid || s.window_id !== target.window_id || typeof s.window_title !== "string") throw Error("Visual source changed.");
   const width = s.screenshot_width, height = s.screenshot_height;
   const bounds = screenRect(s.window_bounds), desktop = shellDesktop(s.virtual_desktop);
   if (!bounds || desktop.status !== "sampled" || !desktop.desktop_id || desktop.on_current_desktop !== true ||
       typeof width !== "number" || typeof height !== "number" || ![width,height].every(n => Number.isSafeInteger(n) && n >= 8 && n <= 2048))
     throw Error("Read the current desktop window at up to 2048 pixels on its long edge.");
   return { title: s.window_title, desktop: desktop.desktop_id, bounds, width, height, originalWidth: s.screenshot_original_width,
-    originalHeight: s.screenshot_original_height, scale: s.scale_factor, cap: frame.size };
+    originalHeight: s.screenshot_original_height, scale: s.scale_factor, cap: size };
 }
 const overlaps = (a: PixelBox, b: PixelBox) => a.x < b.x + b.width && a.x + a.width > b.x && a.y < b.y + b.height && a.y + a.height > b.y;
 const inside = (b: PixelBox, f: {width:number; height:number}) => b.x + b.width <= f.width && b.y + b.height <= f.height;
@@ -127,19 +140,27 @@ async function decode(png: Buffer, geometry: {width:number; height:number}) {
 /** Shared pixel-only decision. The owner of the image, not this matcher, authorizes and maps the input. */
 export class PixelMatcher {
   private readonly seen = new Set<string>();
+  private readonly searches = new Map<Rule, LocalTemplate>();
   private constructor(private readonly baseline: PixelFrame, private readonly anchor?: PixelBox) {}
   remember(id: string) { this.seen.add(id); }
   static async prepare(png: Buffer, size: {width:number; height:number}, spec: VisualSpec) {
     if (![size.width, size.height].every(n => Number.isSafeInteger(n) && n >= 8 && n <= 2048)) throw Error("Unsupported frame size.");
     const base = await decode(png, size);
+    const matcher = new PixelMatcher(base, spec.anchor);
     if (spec.anchor && (!inside(spec.anchor, base) || !textured(base, spec.anchor))) throw Error("Choose a visible, high-contrast anchor inside the image.");
     for (const step of spec.steps) for (const rule of [step.when, step.expect]) {
       if (!rule) continue;
       if (!inside(rule, base)) throw Error("Visual rectangle outside the image.");
-      if (spec.anchor && overlaps(rule, spec.anchor)) throw Error("Keep the anchor separate from monitored regions.");
+      const r = rule.search_px ?? 0;
+      const area = { x:rule.x-r, y:rule.y-r, width:rule.width+2*r, height:rule.height+2*r };
+      if (spec.anchor && overlaps(area, spec.anchor)) throw Error("Keep the anchor separate from monitored regions, including search margins.");
       if (rule === step.when && rule.match === "same" && !textured(base, rule)) throw Error("A template trigger needs a distinctive pattern.");
+      if (r) {
+        if (rule === step.when && overlaps(area, step.expect)) throw Error("Keep the result outside the search area.");
+        matcher.searches.set(rule, new LocalTemplate(base, rule));
+      }
     }
-    return new PixelMatcher(base, spec.anchor);
+    return matcher;
   }
   async sample(png: Buffer, tick: FlowTick<VisualStep>, id: string): Promise<FlowReply | { point: { x:number; y:number } }> {
     if (!id || this.seen.has(id)) return stop("No new capture id.");
@@ -148,9 +169,22 @@ export class PixelMatcher {
       const base = this.baseline, now = await decode(png, base);
       if (this.anchor && !matches(base, now, { ...this.anchor, match:"same", tolerance:12, percent:99 })) return stop("Visual anchor changed.");
       const { step, phase } = tick;
-      const done = matches(base, now, step.expect);
-      if (phase === "verify") return { state: done ? "matched" : "pending" };
-      if (done) return stop("Expected pixels already present. No input sent.");
+      if (phase !== "verify" && matches(base, now, step.expect)) return stop("Expected pixels already present. No input sent.");
+      const rule = phase === "verify" ? step.expect : step.when;
+      if (rule?.search_px) {
+        const hit = this.searches.get(rule)?.locate(now);
+        if (!hit || hit.kind === "budget") return stop("Local search exceeded its budget.");
+        if (hit.kind === "ambiguous") return stop("More than one visual target; inspect the window.");
+        if (hit.kind === "missing") return phase === "send" ? stop("Visual target lost before dispatch.") : {state:"pending"};
+        const c = centre(rule), { point } = hit;
+        if (Math.max(Math.abs(c.x-point.x), Math.abs(c.y-point.y)) < (rule.min_shift_px ?? 0))
+          return phase === "send" ? stop("Visual displacement changed before dispatch.") : {state:"pending"};
+        if (phase !== "send") return { state:"matched", location:point };
+        if (!this.anchor || step.action?.action !== "click" || !tick.locked || tick.locked.x !== point.x || tick.locked.y !== point.y)
+          return stop("Target moved after readiness. No click sent.");
+        return { point };
+      }
+      if (phase === "verify") return { state: matches(base, now, step.expect) ? "matched" : "pending" };
       if (!this.anchor || !step.when) return stop("Missing visual guard.");
       const point = centre(step.when);
       // A high aggregate match must not authorize a click on a covered or changed centre pixel.

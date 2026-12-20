@@ -72,6 +72,52 @@ test.skipIf(!enabled)("local SAFE visual flow on a color chart with independent 
     const opened=await r.perform(at("computer:machine/local"),cwd,JSON.stringify({action:"open",app:title}));
     expect(opened.details).toMatchObject({status:"observed",mode:"safe",target:{pid:child!.pid,window_id:hwnd}});expect(claimed).toBe(true);
     const ref=opened.details.window_ref!,win=at(`computer:window/${ref}`);
+    if (process.env.LIVE_MONITOR === "1") {
+      let captures = 0;
+      const companion = driver.companion.bind(driver);
+      driver.companion = () => {
+        const peer = companion()!;
+        const capture = peer.call.bind(peer);
+        peer.call = async (name,args,signal) => {
+          expect(name).toBe("get_window_state");
+          expect(args).toMatchObject({pid:child!.pid,window_id:hwnd,include_accessibility_tree:false});
+          const answer = await capture(name,args,signal);
+          captures++; return answer;
+        };
+        return peer;
+      };
+      const original = (await r.read(win,cwd,["image"]))!;
+      const observation = r.shorten(`computer:observation/${original.details.observation_id}`);
+      const job = await r.flow({action:"start",observation,timeout_ms:12000,
+        observe:{regions:[{x:100,y:120,width:60,height:40}],until:"returned"}},cwd);
+      expect(job.outcome).toBe("running");
+      expect(job.timeline?.first_frame_ms).toBeTypeOf("number");
+      expect(captures).toBeGreaterThan(0);
+      child!.stdin!.write("blink\n");
+      await sleep(1450); // independent caller; the temporary color has disappeared by its next check
+      const done = await r.flow({action:"wait",id:job.id},cwd);
+      console.log("monitor",JSON.stringify({events,captures,receipt:done}));
+      expect(done.outcome).toBe("verified");
+      expect(events).toEqual(["armed","ready","returned"]);
+      expect(done.timeline?.events.map(e=>e.kind)).toEqual(["changed","settled","returned","settled","verified"]);
+      expect(done.timeline!.keyframes).toBeLessThan(done.timeline!.frames);
+      expect((await r.flow({action:"status",id:job.id,after:2},cwd)).timeline?.events.map(e=>e.seq)).toEqual([3,4,5]);
+      expect(r.grantsAuthority(r.address(observation))).toBe(false);
+      expect(done.action_attempts).toEqual([]);
+      expect(sent).toEqual([]);
+      const after = (await r.read(win,cwd,["image"]))!;
+      expect(after.details.status).toBe("observed");
+      child!.stdin!.write("move\n"); await sleep(110);
+      const moved = (await r.read(win,cwd,["image"]))!;
+      // A 36px-wide template would include the neighbouring result after translation. Use the
+      // patterned tile itself, not its changing background; keep the strict default match threshold.
+      const wait = await r.flow({action:"run",observation:r.shorten(`computer:observation/${moved.details.observation_id}`),
+        visual:{anchor,steps:[{action:"wait",expect:{x:220,y:105,width:30,height:36,match:"same",search_px:40,min_shift_px:15}}]}},cwd);
+      console.log("moving patch",JSON.stringify(wait));
+      expect(wait).toMatchObject({outcome:"verified",location:{x:263,y:123},action_attempts:[]});
+      expect(blocked).toBe(false);
+      if(process.env.LIVE_MONITOR_ONLY==="1")return;
+    }
     const cases=process.env.LIVE_CHART_CLICK==="1"?["click"]:process.env.LIVE_CHART_QUICK==="1"?["wait","ok"]:
       ["wait",...Array(7).fill("ok"),"shift","done","timeout","cancel","noop","resize","popup"];
     for(const scenario of cases){

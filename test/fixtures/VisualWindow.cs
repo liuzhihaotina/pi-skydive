@@ -13,7 +13,7 @@ class VisualWindow : Form {
     readonly Rectangle pad = new Rectangle(60, 100, 140, 80);
     readonly Timer tick = new Timer { Interval=25 };
     string scenario;
-    bool armed, ready, selected, disturbed;
+    bool armed, ready, selected, disturbed, returned;
     int clicks;
     void Report(string what) { journal.WriteLine(what + " " + clock.ElapsedMilliseconds); }
     VisualWindow(string title, string mode) {
@@ -27,7 +27,7 @@ class VisualWindow : Form {
                 while ((line=Console.ReadLine())!=null) {
                     string next=line;
                     BeginInvoke(new Action(delegate {
-                        scenario=next; clicks=0; ready=selected=disturbed=false;
+                        scenario=next; clicks=0; ready=selected=disturbed=returned=false;
                         armed=true; clock.Restart(); Refresh(); Report("armed");
                     }));
                 }
@@ -41,7 +41,8 @@ class VisualWindow : Form {
                 if (scenario=="resize") Width+=40;
                 if (scenario=="popup") new Form {Text="Synthetic offer", Width=180, Height=120, StartPosition=FormStartPosition.CenterParent}.Show(this);
             }
-            if (armed && !ready && ms>520 && scenario!="timeout") { ready=true; Refresh(); Report("ready"); }
+            if (armed && !ready && !returned && ms>520 && scenario!="timeout") { ready=true; Refresh(); Report("ready"); }
+            if (scenario=="blink" && ready && ms>920) { ready=false; returned=true; Refresh(); Report("returned"); }
             Invalidate();
         };
     }
@@ -53,6 +54,12 @@ class VisualWindow : Form {
         g.FillRectangle(ready ? Brushes.LimeGreen : Brushes.DimGray,pad);
         g.FillRectangle(selected || scenario=="done" ? Brushes.DodgerBlue : Brushes.SlateGray,280,100,140,80);
         g.DrawString("Target",Font,Brushes.White,60,188);g.DrawString("Result",Font,Brushes.White,280,188);
+        if (scenario=="move") {
+            int x=224+(ready?28:0);
+            g.FillRectangle(Brushes.White,x,110,26,26);
+            g.FillRectangle(Brushes.Black,x+4,114,12,13);
+            g.FillRectangle(Brushes.Red,x+15,126,8,8);
+        }
         g.FillRectangle(Brushes.Orange, 10+(int)(clock.ElapsedMilliseconds/4%420),245,32,8);
     }
     protected override void OnKeyDown(KeyEventArgs e) {

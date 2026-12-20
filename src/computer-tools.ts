@@ -704,17 +704,24 @@ export function registerComputerTools(pi: ExtensionAPI, resources: ComputerResou
   const inputAnnotations = { readOnlyHint: false, destructiveHint: true, openWorldHint: true };
   if (resources.fast) pi.registerTool({
     ...common, name: "computer_flow", label: "Window flow", annotations: inputAnnotations,
-    description: "Run a verified plan on a local session-opened Windows window or disposable browser page. Use steps for strict UI Automation or browser controls; visual instead for guarded image-only Windows actions. Use run for one receipt, or start then wait by id. Authorized low-risk actions only. Stop on incomplete results; never replay a prefix.",
+    description: "Run a verified plan on a local session-opened Windows window or disposable page. Choose steps for controls, visual for guarded pixels (search_px to relocate), or observe for a read-only event monitor. Use run or start then wait by id. Low-risk actions only. Stop on incomplete results; never replay a prefix.",
     parameters: flowParameters,
     async execute(_id, params, signal, _update, ctx) {
       try {
         const r = await resources.flow(params, ctx.cwd, signal);
         const running = r.outcome === "running", verified = r.outcome === "verified";
-        const effect = verified ? "applied" : running || r.action_attempts.some(a => a.outcome !== "refused") ? "unknown" : "not-applied";
+        const observing = r.backend === "monitor" || r.backend === "page-monitor";
+        const effect = observing ? "not-applied" : verified ? "applied" : running || r.action_attempts.some(a => a.outcome !== "refused") ? "unknown" : "not-applied";
         const prefix = r.action_attempts.map(a => `${a.step + 1}:${a.operation}=${a.outcome}`).join(", ");
-        const label = { native: "Windows", visual: "Windows visual", browser: "Browser", "page-visual": "Browser visual" }[r.backend];
+        const label = { native: "Windows", visual: "Windows visual", browser: "Browser", "page-visual": "Browser visual",
+          monitor:"Windows monitor", "page-monitor":"Browser monitor" }[r.backend];
+        const log = r.timeline;
+        const summary = log?.events.map(e => `#${e.seq} +${e.ms}ms ${e.kind}` + ("region" in e ? ` r${e.region} (${e.percent}% vs original, mean ${e.mean_rgb})` :
+          "x" in e ? ` x=${e.x} y=${e.y}` : ` step ${e.step}`)).join("; ");
         const text = `${label} flow ${r.id}: ${r.outcome}, ${r.verified_steps}/${r.total} steps verified, ${r.samples} samples in ${r.elapsed_ms} ms. ` +
-          (prefix ? `Dispatch: ${prefix}. ` : "") +
+          (observing ? `Read-only; no input. ${log?.first_frame_ms !== undefined ? `First frame at ${log.first_frame_ms} ms. ` : "No confirmed frame. "}`
+            : prefix ? `Dispatch: ${prefix}. ` : "") +
+          (log ? `Key frames ${log.keyframes}/${log.frames}, latest=${log.latest}, evicted=${log.dropped}. ${summary ?? ""} ` : "") +
           (running ? `Phase: ${r.phase}. Use computer_flow wait or cancel with this id.` : verified ? "The requested conditions held. Read again before new input."
             : `${r.reason ?? "Stopped."} Read the window before deciding. Never replay the prefix.`);
         return { content: [{ type: "text" as const, text }], details: r,

@@ -46,7 +46,7 @@ const tabs: Tab[] = [];
 /** The tab every page operation targets. Only open, new_tab and switch_tab change it; popups never take it implicitly. */
 let active: Tab | undefined;
 /** Only the latest viewport capture of this browser can ground a click. */
-interface FrameBinding { frame: PageFrame; tab: Tab; geometry: FrameGeometry[]; revision?: string; origin: string; spent?: boolean }
+interface FrameBinding { frame: PageFrame; tab: Tab; geometry: FrameGeometry[]; revision?: string; origin: string; capturedAt: number; spent?: boolean }
 let pageFrame: FrameBinding | undefined;
 const frameTrackerKey = `pi-page-frame-${randomUUID()}`;
 /** Tab and dialog events since the last snapshot, oldest first. */
@@ -880,6 +880,7 @@ async function capturePageFrame() {
   const before = await readFrameGeometry(page);
   // A plain device-pixel screenshot avoids the visible flash from Playwright's CSS-scale or clipped captures.
   const png = await page.screenshot({ timeout: 10_000 });
+  const capturedAt = performance.now();
   const after = await readFrameGeometry(page);
   const raw = { width: png.readUInt32BE(16), height: png.readUInt32BE(20) };
   const viewport = before[0];
@@ -888,12 +889,12 @@ async function capturePageFrame() {
     throw Error("Could not establish a stable browser viewport. Read the window with page-image again.");
   const frame = { id: randomUUID(), ...pageImageSize(raw) };
   const revisionForFlow = flow && flow === flowRevision() ? flow : undefined;
-  pageFrame = { frame, tab, geometry: before, origin:frame.id, revision:revisionForFlow };
+  pageFrame = { frame, tab, geometry: before, origin:frame.id, revision:revisionForFlow, capturedAt };
   return { frame, png: png.toString("base64"), url: page.url(), title: tab.title, visual: !!revisionForFlow };
 }
 
 /** Check the exact capture immediately before any mouse or keyboard input, on the browser worker. */
-async function clickPageFrame(action: WebAction & { frameId?: string }, visual?: AbortSignal) {
+async function clickPageFrame(action: WebAction & { frameId?: string }, visual?: AbortSignal, relocated = false) {
   const frame = pageFrame, tab = active;
   const stale = () => Error('This page-image frame is no longer current for this browser tab. Read the window with page-image again. Nothing was sent.');
   if (!frame || frame.spent || frame.frame.id !== action.frameId || !tab || frame.tab !== tab) throw stale();
@@ -910,6 +911,8 @@ async function clickPageFrame(action: WebAction & { frameId?: string }, visual?:
   }
   if (visual) {
     if (visual.aborted || !frame.revision || flowRevision() !== frame.revision) throw stale();
+    if (relocated && performance.now() - frame.capturedAt > 250)
+      return { state:"stop", reason:"Relocated target expired before dispatch." };
     frame.spent = true; // Geometry may continue to anchor a visual flow, input authority may not.
   } else pageFrame = undefined;
   try {
@@ -926,7 +929,7 @@ async function clickPageFrame(action: WebAction & { frameId?: string }, visual?:
 
 /** Each visual tick inherits the original page frame's tab, document and exact scroll/zoom geometry.
  * Only the most recent fresh frame may be clicked, once. No locator, page history or snapshot read. */
-async function visualFrame(args: { origin:string; frameId?:string; point?:{ x:number; y:number } }, signal: AbortSignal) {
+async function visualFrame(args: { origin:string; frameId?:string; point?:{ x:number; y:number }; relocated?:boolean }, signal: AbortSignal) {
   const prior = pageFrame;
   const stop = () => ({ state:"stop", reason:"The page, viewport or visual frame changed." });
   if (!prior?.revision || prior.origin !== args.origin || prior.tab !== active || signal.aborted ||
@@ -936,7 +939,7 @@ async function visualFrame(args: { origin:string; frameId?:string; point?:{ x:nu
     return clickPageFrame({ action:"timeline", frameId:args.frameId, events:[
       { type:"move", at_ms:0, x:args.point.x, y:args.point.y },
       { type:"button_down", at_ms:0, button:"left" }, { type:"button_up", at_ms:0, button:"left" },
-    ] }, signal);
+    ] }, signal, args.relocated);
   }
   const shot = await capturePageFrame();
   const fresh = pageFrame;
