@@ -1,75 +1,77 @@
 # Pi Skydive
 
-**Pi 的 Windows 桌面与浏览器自动化实验分支。** 目标是减少重复截图、控件树遍历和模型往返，让本地执行器完成已获授权、可以明确核验的步骤。模型仍负责理解任务、选择目标和处理例外。
+**English** | [简体中文](README.zh-CN.md)
 
-本项目基于 **Alex Shpunt** 的 [Pi Agent Computer Use](https://github.com/alexshpunt/pi-agent-computer-use) 二次开发，起点是上游 `develop` 的 [8e40463](https://github.com/alexshpunt/pi-agent-computer-use/commit/8e40463950e6c4a95d81948f5d2d87ee001de9a8)。保留原项目的提交历史、版权声明和 [MIT 许可证](LICENSE)。感谢原作者和贡献者。
+Pi Skydive is an experimental Windows desktop and browser automation extension for [Pi](https://pi.dev/). The model chooses targets and handles exceptions. A local executor waits for changes, performs authorized steps and checks the results, reducing repeated screenshots, accessibility tree walks and model round trips.
 
-**后续我愿意向原作者仓库提交 Pull Request（PR）**，优先将纯截图性能优化、避免重复输入等通用改动拆成独立的小型 PR，附上复现步骤、回归测试和性能数据，并根据上游维护者的反馈调整。当前实验结果不代表上游已合并或认可这些改动。
+[Quick start](#quick-start) · [What changed](#what-changed) · [Benchmarks](#benchmarks) · [Per-run data](docs/benchmarks/v14.md) · [Tool reference](docs/computer-resources.md) · [Upstream README](#upstream-readme)
 
-> **Upstream:** This is an independent experimental fork of [alexshpunt/pi-agent-computer-use](https://github.com/alexshpunt/pi-agent-computer-use). I’m happy to contribute generally useful changes back upstream as focused pull requests with tests and reproducible benchmarks. This is not an official Skydive implementation or a benchmark against Skydive.
+**Upstream:** This project builds on [Pi Agent Computer Use](https://github.com/alexshpunt/pi-agent-computer-use) by **Alex Shpunt**, starting at [8e40463](https://github.com/alexshpunt/pi-agent-computer-use/commit/8e40463950e6c4a95d81948f5d2d87ee001de9a8) on `develop`. It retains the original Git history, copyright notice and [MIT license](LICENSE). Thanks to Alex and the upstream contributors.
 
-[优化清单](#优化清单) · [性能对照](#性能对照) · [运行与复测](#运行与复测) · [逐轮数据](docs/benchmarks/v14.md) · [工具接口](docs/computer-resources.md)
+**Contributing back:** I’m happy to submit generally useful changes upstream as small, focused pull requests, starting with image-only capture and safeguards against duplicate input. I’ll include regression tests, reproduction steps and measurements, and adapt the changes to maintainer feedback. These experiments have not been endorsed or merged by upstream.
 
-## 优化清单
+> Pi Skydive is an independent project, not an official Skydive implementation. The measurements below are not comparisons with Skydive.
 
-V1–V14 是本分支的开发阶段，不是上游的 npm 版本号。分析文字、定位控件和获得输入权限是三件不同的事。识别不确定时停止，不把“驱动已送达”当作业务成功。
+## What changed
 
-| 阶段 | 改动 | 实测或能力边界 |
+V1–V14 are development milestones, not upstream npm releases. Reading text or locating a control does not grant permission to click it. A `delivered` receipt confirms delivery, not that the application did what the user intended.
+
+| Stage | Change | Results and limits |
 | --- | --- | --- |
-| V1 | [原生截图](src/computer-resources.ts)保持 `image` 模式，后续不再补采 UI Automation（UIA）控件树；[不确定输入保护](src/session.ts)禁止猜测性重发 | 复杂窗口每次后台按键的完整 UIA 请求从 2 次降为 0，视口从 3 次降为 0。`full` 仍保留控件信息。 |
-| V2 | 受控浏览器默认返回精简 DOM 索引，支持缓存搜索；定位器输入优先比较 DOM 差异 | 动画测试页返回文本从 23,823 B 降至 3,616 B，填写并提交的截图调用从 4 次降至 0。坐标操作仍可走图像路径。 |
-| V3 | [`computer_flow`](src/window-flow.ts) 在同一网页内执行有条件的填写、回车、等待和点选 | 每次 1–6 步；异步启动返回任务号中位 0.5 ms，**完成并验收仍需 498.1 ms**（各策略 5 轮，含 340 ms 模拟等待）。 |
-| V4 | [Windows 原生流程](src/native-flow.ts)使用可写编辑框、按钮 Invoke 和轻量窗口身份检查 | 同一三步流程每轮 UIA 读取 11 → 9 次；结果出现到点选 589 → 120.5 ms。 |
-| V5 | [视觉条件](src/visual-flow.ts)在本地判断颜色、模板、区域变化和连续稳定帧 | Windows 色卡变绿到应用收到后台空格中位 173.5 ms，6/6 正确，流程内未读 UIA。不是后台鼠标点击成绩。 |
-| V6 | [局部模板重定位](src/visual-locator.ts)允许目标平移，要求唯一、停稳和发送前新帧 | 同一回环页面目标平移 64 px，4 秒预算内固定位置 0/4，重定位 4/4；重复目标、再次移动、过期帧均不点。 |
-| V7 | [后台观察与事件记录](src/visual-memory.ts)只回传关键变化，不让模型循环看全屏 | 一次约 400 ms 的短提示，调用方等待 1,450 ms 后仍能查到出现和消失；11 帧中记录 4 个关键变化帧。 |
-| V8 | [`computer_popup`](src/windows-popup.ts) 识别独立的 Windows“打开方式”选择器，使用一次性票据并核验最终文档 | 3 个真实选择器样本各操作一次。只覆盖已授权的本地 DOCX → WPS Office → 仅一次，不改默认应用，不代点管理员授权。 |
-| V9 | [`computer_draft`](src/verified-draft.ts) 逐字核验，受限漏字纠正；[`computer_result`](src/output-watch.ts) 联合检查新文件和完成标识 | 150 字符整段写入并核验中位 183.4 ms；双路测试中文件就绪比界面确认早约 1.01 秒，仍须等待两路确认。 |
-| V10 | [按编辑能力选路](src/auto-draft.ts)，支持标准 Windows 编辑框、RichEdit、网页输入框和部分可编辑区域 | WinForms、Chrome、Edge 各 26 个共同适用写入用例，独立读回 **78/78**；另测拒绝、应用改写和失焦，不计入上述分母。 |
-| V11 | [自绘图块检测](src/visual-shape.ts)处理位移、缩放、变色和相似图案干扰 | 离线缩放加变色 0/24 → 20/24；纯平移原模板 12/12、新方法 10/12，因此保留两条路径。 |
-| V12 | [`computer_vision`](src/visual-semantic.ts) 用 Windows OCR、图标和相对位置定位，点击前复核整块搜索区 | 自绘 Windows 9/9、Chrome Canvas 6/6 正确；12 个反例均未点击。仅限明确标签及受支持图标。 |
-| V13 | [`computer_route`](src/window-route.ts) 在派发前选择 DOM、UIA 或明确授权的视觉路径；增加 [`/computer-stats`](src/computer-stats.ts) | 6 类受控界面各 6 次，共 36/36 次单击核验正确，20 个禁止派发用例无输入。效果不明不换路径重试。 |
-| V14 | [`computer_scan`](src/visual-scan.ts) 一张图读取至多 10 个区域，或按预先确认的列表连续打开至多 6 个只读预览 | Chrome、Edge 的英文画布与中文 HTML 共 24/24 条详情核验正确。10 个派发前反例无点击；16 个派发后异常均未重放。 |
+| V1 | Keep [native captures](src/computer-resources.ts) image-only after input. [Skip the foreground retry](src/session.ts) when a busy UIA pixel click reports an unverifiable effect without an explicit refusal. | Full UI Automation (UIA) walks per background keypress dropped from 2 to 0 for a complex window and from 3 to 0 for a viewport. `full` retains control information. |
+| V2 | Return a compact, searchable DOM index and compare DOM changes for locator-based input. | On an animated test page, response text fell from 23,823 B to 3,616 B. Screenshot calls for fill and submit fell from 4 to 0. Point actions still support pixels. |
+| V3 | Run 1–6 conditional steps in one document using [`computer_flow`](src/window-flow.ts). | The async job ID returned in 0.5 ms, but **completion and verification took 498.1 ms** (medians, 5 runs per strategy, including a 340 ms simulated delay). |
+| V4 | Use writable edit controls, button invocation and lightweight window identity checks in [native flows](src/native-flow.ts). | UIA reads fell from 11 to 9 per three-step flow. Time from result availability to selection fell from 589 to 120.5 ms. |
+| V5 | Check colors, templates, changes and frame stability [locally](src/visual-flow.ts). | 173.5 ms median from a green indicator to the app receiving a background Space keypress. 6/6 correct, no UIA walks. Not a mouse-click test. |
+| V6 | [Reacquire a translated target](src/visual-locator.ts) only if it is unique, stationary and visible in a fresh frame. | After a 64 px shift, each run had 4 seconds to finish. Fixed coordinates succeeded 0/4 times and local search 4/4. Duplicates, renewed movement and stale frames blocked clicks. |
+| V7 | [Observe regions in the background](src/visual-memory.ts) and return events instead of polling the model. | In one run, the caller could still see when a roughly 400 ms signal appeared and disappeared after waiting 1,450 ms. Of 11 frames, 4 captured key changes. |
+| V8 | Detect the Windows **Open with** dialog, use a single-use ticket and verify the opened document with [`computer_popup`](src/windows-popup.ts). | One action per dialog in 3 real samples. Limited to an authorized local DOCX → WPS Office → Just once. No default-app changes or administrator approvals. |
+| V9 | Verify text and narrowly repair omissions with [`computer_draft`](src/verified-draft.ts). Check both a new file and a completion label with [`computer_result`](src/output-watch.ts). | A verified 150-character write took 183.4 ms median. In a separate test the file was ready about 1.01 s before the UI; both signals were required. |
+| V10 | [Choose a writer by control capability](src/auto-draft.ts) for Windows Edit, RichEdit, web inputs and supported editable regions. | WinForms, Chrome and Edge each ran 26 cases. Independent readback confirmed **78/78** writes. Refusals, app rewrites and lost focus were tested separately. |
+| V11 | [Match painted shapes](src/visual-shape.ts) across moves, resizing and color changes. | Offline, resizing plus recoloring improved from 0/24 to 20/24. For translation alone, the original template scored 12/12 vs. 10/12 for shapes. Both paths remain available. |
+| V12 | Locate printed labels and supported icons by Windows OCR and relative position with [`computer_vision`](src/visual-semantic.ts). Recheck the entire region before clicking. | Correct clicks in 9/9 Windows and 6/6 Chrome canvas cases; no clicks in 12 negative cases. |
+| V13 | Select DOM, UIA or explicitly scoped visual input before dispatch with [`computer_route`](src/window-route.ts). Add [`/computer-stats`](src/computer-stats.ts). | Across 6 controlled surfaces with 6 runs each, 36/36 single clicks were verified. No input occurred in 20 negative cases. No route switching after an uncertain dispatch. |
+| V14 | Read up to 10 regions from one screenshot or open up to 6 pre-approved, read-only previews with [`computer_scan`](src/visual-scan.ts). | 24/24 records verified on English canvases and Chinese HTML in Chrome and Edge. No clicks in 10 pre-dispatch rejection cases; no replays in 16 interrupted cases. |
 
-## 性能对照
+## Benchmarks
 
-测试环境：Windows 11 x64、Node.js 24.16.0、Windows CUA 驱动 0.73.6。使用本地 WinForms 测试窗口及回环网页，时延取正式样本的**中位数**，`n` 为每种方案的正式轮数。降幅 = `1 − 优化后中位数 / 对照中位数`。不同任务和基线不能相乘，也不能外推到任意应用。
+Tests ran on Windows 11 x64 with Node.js 24.16.0 and Windows CUA 0.73.6, using WinForms fixtures and local loopback pages. Times are **medians**. `n` is the number of measured runs per strategy. Reduction = `1 − optimized median / baseline median`. The baselines differ by row. Do not multiply these reductions or extrapolate them to arbitrary applications.
 
-### 本地工具耗时
+### Local tool timings
 
-| 测试任务 | 对照 → 优化方案 | n | 对照 | 优化后 | 耗时降低 |
+| Task | Comparison | n | Baseline | Optimized | Reduction |
 | --- | --- | ---: | ---: | ---: | ---: |
-| 159 控件窗口，后台 Space 到图像回执 | 上游基线 → V1 `image` | 12 | 1,580.0 ms | 184.8 ms | **88.3%** |
-| 同一窗口，使用视口 | 上游基线 → V1 `image` + 视口 | 12 | 2,084.3 ms | 201.5 ms | **90.3%** |
-| 同一窗口，保留完整 UI 对照 | 上游基线 → V1 `full` | 12 | 1,457.8 ms | 1,457.6 ms | 约 0% |
-| Chrome，读取、填写并回车 | V1 完整 DOM → V2 网页索引 | 6 | 1,030.30 ms | 40.55 ms | **96.1%** |
-| WinForms，填写、提交、等待并点选结果 | V4 初版 → 轻量身份检查与就绪优化 | 6 | 1,929.5 ms | 721.0 ms | **62.6%** |
-| 150 字符，标准编辑框整段写入 | 普通 UIA → V9 UIA 写入并读回 | 6 | 208.0 ms | 183.4 ms | **11.8%** |
-| 同一张截图上的 10 个短标签 | V14 逐个读取 → V14 批量读取 | 6 | 275.1 ms | 97.7 ms | **64.5%** |
+| 159 controls, background Space to image receipt | Upstream → V1 `image` | 12 | 1,580.0 ms | 184.8 ms | **88.3%** |
+| Same window, scoped viewport | Upstream → V1 `image` + viewport | 12 | 2,084.3 ms | 201.5 ms | **90.3%** |
+| Same window, full UI control case | Upstream → V1 `full` | 12 | 1,457.8 ms | 1,457.6 ms | ~0% |
+| Chrome: read, fill and press Enter | V1 full DOM → V2 page index | 6 | 1,030.30 ms | 40.55 ms | **96.1%** |
+| WinForms: fill, submit, wait and select | Initial V4 → lightweight identity and readiness checks | 6 | 1,929.5 ms | 721.0 ms | **62.6%** |
+| Write 150 characters to a standard edit control | Plain UIA → V9 UIA with readback | 6 | 208.0 ms | 183.4 ms | **11.8%** |
+| 10 short labels on the same screenshot | V14 individual reads → V14 batch | 6 | 275.1 ms | 97.7 ms | **64.5%** |
 
-- V1 计时包括身份检查、按键、采样和图像差异回执，不含首张图。真正发键只从 9.1 降至 8.7 ms，主要收益是省掉多余的控件树遍历。
-- V2 使用有动画、搜索框和 280 个链接的本机页面，不含公网加载。V4 含 340 ms 模拟结果等待。V9 对照只在测试输入框禁用输入法，未修改系统输入法。
-- V14 的两个方案共用同一张截图，不含初读；首次批量调用含 OCR 冷启动为 1,030.5 ms。正式样本各核对 60 个标签，不代表任意密集中文页面的识别率。
+- V1 includes identity checks, input, sampling and pixel comparison, excluding the initial read. Sending the key itself went from 9.1 to 8.7 ms. Most of the savings came from skipping redundant UIA walks.
+- V2 used an animated local page with a search field and 280 links, not a public website. V4 includes a 340 ms simulated wait. V9 disabled the input method editor only in the fixture's edit control, not system-wide.
+- Both V14 strategies used the same screenshot, excluding the initial read. The first batch call took 1,030.5 ms including OCR startup. Each strategy checked 60 labels; this is not an accuracy estimate for dense multilingual pages.
 
-### 连续阅读三条详情：把模型往返和本地执行分开
+### Three detail panels: model round trips vs. local execution
 
-真实 Pi RPC、Codemode、临时 Chrome 和本机 OCR，**模型提供方为脚本化响应**。三种策略各 3 轮，轮换顺序，9/9 个任务、27/27 次可信点击及对应完成事件均核验通过。三组都使用 V14，区别在于怎样组织调用。
+All three strategies used V14 with real Pi RPC, Codemode, disposable Chrome and local OCR. **The model provider was scripted.** Each strategy ran three times in rotating order. All 9 tasks passed, with 27/27 trusted clicks and corresponding completion events independently verified.
 
-| 指标 | 逐条调用 | 一段脚本循环调用 | 一次批量扫描 |
+| Metric | Separate turns | Script loop | Batch scan |
 | --- | ---: | ---: | ---: |
-| 主操作区间的电脑工具调用 | 6 | 6 | **2** |
-| 主操作中途模拟提供方请求 | 2 | 0 | **0** |
-| 含初读的本地取图帧数 | 21 | 21 | **17** |
-| OCR 调用 | 12 | 12 | **8** |
-| 首个主工具启动到最后一个主工具返回 | 8.508 s | 8.293 s | **6.623 s** |
-| 首次模拟请求至验收，含浏览器启动 | 13.457 s | 13.423 s | **11.839 s** |
-| 含测试进程准备与退出 | 19.268 s | 19.251 s | **18.420 s** |
+| Computer tool calls in the main interval | 6 | 6 | **2** |
+| Intervening scripted provider requests | 2 | 0 | **0** |
+| Local frames including the initial read | 21 | 21 | **17** |
+| OCR calls | 12 | 12 | **8** |
+| First main tool start to last main tool return | 8.508 s | 8.293 s | **6.623 s** |
+| First scripted request to verification, including browser startup | 13.457 s | 13.423 s | **11.839 s** |
+| Whole test process, including setup and teardown | 19.268 s | 19.251 s | **18.420 s** |
 
-批量方案的主操作耗时比逐条调用低 **22.15%**，比手写循环低 **20.13%**。算入浏览器启动，相对逐条调用的降幅为 **12.02%**；再计入测试进程准备和退出则为 **4.40%**。手写循环也能消除两次中途请求。**这些结果不是云模型推理延迟、计费次数或真实办公任务的提速承诺。** [逐轮数据、失败案例和复测命令](docs/benchmarks/v14.md)
+Batching reduced the main interval by **22.15%** vs. separate turns and **20.13%** vs. a script loop. Compared with separate turns, the reduction was **12.02%** including browser startup and **4.40%** for the whole test process. A script loop also eliminated both intervening requests. These figures do not measure model inference time, billing or the speed of a real office task. [Per-run measurements, failure cases and reproduction steps](docs/benchmarks/v14.md)
 
-## 运行与复测
+## Quick start
 
-本分支保留上游包名，**下方原项目的 npm 命令安装的是上游版**。试用这里的实验功能，请在 Windows PowerShell 使用 Node.js 24 和已安装的 [Pi](https://pi.dev/)，只加载这一个副本：
+This project retains the upstream package name. **`pi install npm:pi-agent-computer-use` installs upstream, not Pi Skydive.** To try this version, install [Pi](https://pi.dev/) and Node.js 24, then run the following in Windows PowerShell. The command loads only one copy of the extension.
 
 ```powershell
 git clone https://github.com/liuzhihaotina/pi-skydive.git
@@ -80,16 +82,16 @@ $env:PI_COMPUTER_USE_FAST = '1'
 pi.cmd --no-session --no-extensions -e builtin:tool-search -e builtin:codemode -e .\src\index.ts --tools +codemode --no-skills --skill .\skills\computer-use\SKILL.md --no-mcp --no-context-files
 ```
 
-- 启动后先用 `/computer-mode` 核对权限，建议用 `/computer-mode safe` 在一次性窗口体验。快速模式不授予额外权限。启用急停时，1 秒内连续按 3 次 Esc 停止输入。SAFE 是窗口所有权限制，不是操作系统沙箱。
-- `PI_COMPUTER_USE_FAST=1` 开启实验工具；关闭它不等于回退所有底层修复。`/computer-stats` 展示最近一次已结束任务的时间、工具占用和调用间隙；间隙还可能包含调度、网络、其他工具和用户等待。
-- 已有个人窗口的 `computer_scan` 仅支持在已有权限和认领条件下读取指定区域；连续预览只对本会话打开的临时页面生效。不要批量执行登录、发送、付款、授权或其他账号变更。OCR 结果可能有误，重要数字应对照原图。
-- 本地 `npm run typecheck` 和 **52 个相关测试文件的 946 项单测**通过，另有 4 个旧功能真机回归文件通过。这不是全仓 CI 或全部软件兼容性证明。Windows 原生后台坐标点击仍可能返回 `unknown`，不能把浏览器成功当作该问题已解决。
+- Check `/computer-mode` before use. Start with `/computer-mode safe` and a disposable window. The fast mode grants no additional rights. When the emergency stop is enabled, press Esc three times within one second to stop input. Safe mode limits window ownership; it is not an OS sandbox.
+- `PI_COMPUTER_USE_FAST=1` enables the experimental tools. Turning it off does not revert all underlying fixes. `/computer-stats` reports the last settled run, tool time and gaps between calls. Gaps may include scheduling, network delays, other tools and user pauses.
+- On an existing personal window, `computer_scan` can only read scoped regions with the required permission and claim. Automatic previews are limited to disposable pages opened by this session. Never batch sign-in, sending, payments, approvals or account changes. Check important OCR values against the image.
+- Local validation passed `npm run typecheck`, **946 unit tests across 52 relevant files** and 4 live regression files. This is not the entire CI suite or proof of universal app support. Native Windows background point clicks may still return `unknown`; browser success does not resolve that limitation.
 
 ---
 
-## 上游项目说明 · Upstream README
+## Upstream README
 
-以下保留原作者的项目介绍。演示、包版本、CI 徽章和上游安装说明均来自 [Pi Agent Computer Use](https://github.com/alexshpunt/pi-agent-computer-use)，不是本分支的发布记录。
+The following introduction, demos, package versions, CI badges and installation instructions belong to [Pi Agent Computer Use](https://github.com/alexshpunt/pi-agent-computer-use). They are not release notes for Pi Skydive. To run this version, use the [quick start](#quick-start) above.
 
 <p align="center">
   <img src="assets/banner.png" alt="Pi Agent Computer Use" width="100%">
