@@ -88,6 +88,28 @@ A frame click is only for that action; keep using locators for nearby DOM contro
 - Playwright Extension — installed by the user; attaching waits up to 2 minutes for "Allow & select".
 - VS Code's integrated browser — through `/computer-setup vscode-bridge` and a full VS Code restart.
 
+### Bounded browser flows (fast trial only)
+
+`computer_flow` samples just the controls a plan names, without a model call, screenshot or full DOM snapshot between steps. It is for **authorized low-risk steps on one document** in a disposable local browser opened by this session. It does not attach to a personal browser, monitor the desktop continuously or cross a navigation. Do not use it for sign-in, messages, uploads, deletion, purchases or other sensitive operations.
+
+Use `tool_search` for `computer_flow`. Give `run` the latest page observation address from a Read or Search and 1–6 steps. For example, on a search form known to update its results in place:
+
+```json
+{
+  "action": "run",
+  "observation": "computer:local/o2ab",
+  "steps": [
+    {"action":"fill", "target":{"role":"searchbox","name":"Search"}, "text":"demo"},
+    {"action":"enter", "target":{"role":"searchbox","name":"Search"}, "expect":{"target":{"test_id":"result"},"value":"Result: demo"}},
+    {"action":"click", "target":{"role":"button","name":"Pick result"}, "expect":{"target":{"test_id":"output"},"value":"Selected demo"}}
+  ]
+}
+```
+
+- Targets are exact names (`role` + `name`, `label`, `placeholder`, or `test_id`), not refs or coordinates. `wait` takes only `expect`; `fill` verifies the value automatically; `enter` and `click` need `expect`. Use `when` for an additional prerequisite. Each condition has a target and one of `is`, `value`, `contains`. Inputs require a unique visible enabled control and an expected state that is not already present. A fill followed immediately by Enter must name the same field; its value is checked again.
+- `start` returns a flow id immediately. Do independent work on another resource, then `wait` with that `id` in the same turn. `status` reads progress; `cancel` stops further steps. Do not poll from the model. The target window is reserved until the flow ends. Up to four flows can run on separate windows. Default total deadline 5 s (maximum 30 s); default interval 60 ms plus sample time; `stable` requests 1–5 consecutive matches.
+- `verified` means the specified conditions held, not proof of any other effect. The receipt distinguishes delivered inputs from verified steps. For `stopped`, `cancelled`, `timed_out`, `unknown` or lost transport, read the window again before deciding. Input in flight may finish. Never replay the prefix. The starting observation is spent. A dialog, changed document, new tab or ambiguous target needs a fresh decision. Ending the activity, settling the agent, closing the session and a human stop cancel remaining steps.
+
 ## Work apart from the human's desktop
 
 - Windows Sandbox — its own focus, pointer, windows and clipboard; starts in 15–20 s, and the human's Windows session must be active. Networking is enabled. The guest has no Notepad.

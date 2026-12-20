@@ -208,6 +208,8 @@ export class McpDriver implements Driver {
   private readonly humanStop?: HumanStop;
   /** This process reported the stop and refuses all input until it exits; the next call after a resume starts a new one. */
   private stoppedNatively = false;
+  /** Browser flows use this driver's identity peer but do not normally call its native input tools. */
+  get inputStopped(): boolean { return this.stoppedNatively || !!this.humanStop?.stopped; }
   private stopSubscriptions: (() => void)[] = [];
 
   constructor(private readonly config: ComputerConfig, private readonly version: "0.33.2" = "0.33.2",

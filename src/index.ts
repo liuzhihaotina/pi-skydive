@@ -94,10 +94,17 @@ export default async function computerUse(pi: ExtensionAPI): Promise<void> {
     if (!active.includes("tool_search") && pi.getAllTools().some(tool => tool.name === "tool_search"))
       pi.setActiveTools([...active, "tool_search"]);
   });
-  pi.on("agent_settled", event => event.aborted ? provider.resources.interruptDesktopActivities() : undefined);
+  // A flow may outlive its starting tool call, never a human stop or the agent turn that started it.
+  const releaseStop = humanStop.onStop(() => { void provider.resources.cancelFlows(); });
+  pi.on("agent_settled", async event => {
+    await provider.resources.cancelFlows();
+    if (event.aborted) await provider.resources.interruptDesktopActivities();
+  });
   // Copilot's Responses route makes every optional field of a tool with unsaid strictness required (LPT-975).
   registerToolOmission(pi, computerNamespace().name);
   pi.on("session_shutdown", async () => {
+    releaseStop();
+    await provider.resources.cancelFlows();
     if (loading) await loading.catch(() => undefined);
     visuals.clear();
     await session?.close();

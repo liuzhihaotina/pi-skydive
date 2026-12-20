@@ -1,0 +1,194 @@
+import { randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
+import { isDeepStrictEqual } from "node:util";
+import { Type, type Static } from "typebox";
+import { Value } from "typebox/value";
+import { StringEnum } from "./string-enum.ts";
+import { browserAttempt, type ActionAttempt } from "./action-attempt.ts";
+import { validateWait, type UiCondition } from "./ui-conditions.ts";
+import { validateWebAction, type WebAction } from "./web-browser.ts";
+
+// A plan names controls, never coordinates, snapshot-local refs, page code or arbitrary keyboard shortcuts.
+const name = Type.String({ minLength: 1, maxLength: 256 });
+const target = Type.Object({ role: Type.Optional(name), name: Type.Optional(name), label: Type.Optional(name),
+  placeholder: Type.Optional(name), test_id: Type.Optional(name) }, { additionalProperties: false,
+  description: "One exact main-page control by role + name, label, placeholder or test_id. No refs or CSS." });
+const condition = Type.Object({ target, is: Type.Optional(StringEnum(["visible", "hidden", "enabled", "disabled", "checked", "unchecked", "focused", "exists", "absent"] as const)),
+  value: Type.Optional(Type.String({ maxLength: 512 })), contains: Type.Optional(Type.String({ minLength: 1, maxLength: 512 })) },
+  { additionalProperties: false, description: "One check: is, exact value, or contains. Use a specific expected result, not generic page activity." });
+const step = Type.Object({ action: StringEnum(["wait", "fill", "enter", "click"] as const), target: Type.Optional(target),
+  text: Type.Optional(Type.String({ minLength: 1, maxLength: 512 })), when: Type.Optional(condition), expect: Type.Optional(condition) },
+  { additionalProperties: false, description: "wait needs expect. fill needs target and text; verifies the value automatically. enter/click need target and expect. Optional when gates input. No navigation or sensitive actions." });
+export const flowParameters = Type.Object({
+  action: StringEnum(["run", "start", "status", "wait", "cancel"] as const),
+  observation: Type.Optional(Type.String({ minLength: 1, description: "run/start: latest DOM observation address of a disposable local browser opened by this session." })),
+  steps: Type.Optional(Type.Array(step, { minItems: 1, maxItems: 6 })),
+  timeout_ms: Type.Optional(Type.Integer({ minimum: 100, maximum: 30000, description: "Total run/start budget; default 5000." })),
+  interval_ms: Type.Optional(Type.Integer({ minimum: 50, maximum: 1000, description: "Local sample interval; default 60." })),
+  stable: Type.Optional(Type.Integer({ minimum: 1, maximum: 5, description: "Consecutive matching samples per check; default 1. Use 2 for transient states." })),
+  id: Type.Optional(Type.String({ minLength: 1, maxLength: 64, description: "status/wait/cancel: the job id returned by start." })),
+}, { additionalProperties: false });
+export type FlowRequest = Static<typeof flowParameters>;
+interface Step { action?: WebAction; before: UiCondition[]; expect: UiCondition }
+export interface FlowPlan { steps: Step[]; timeout: number; interval: number; stable: number }
+export interface FlowTick { revision: string; phase: "ready" | "send" | "verify"; step: Step; budget: number }
+export interface FlowReply { state: "pending" | "matched" | "sent" | "stop" | "unknown"; reason?: string }
+export type FlowWorker = (tick: FlowTick, signal: AbortSignal) => Promise<FlowReply>;
+
+/** Validate and normalize every step before any window, observation or input is touched. */
+export function flowRequest(raw: unknown): { id: string; action: "status" | "wait" | "cancel" } |
+  { observation: string; action: "run" | "start"; plan: FlowPlan } {
+  if (!Value.Check(flowParameters, raw)) throw Error("Invalid computer_flow fields or limits. Use 1..6 steps and a total timeout of 100..30000 ms.");
+  const p = raw as FlowRequest;
+  if (p.action !== "start" && p.action !== "run") {
+    if (!p.id || Object.keys(p).some(k => k !== "action" && k !== "id")) throw Error("status, wait and cancel take only a flow id.");
+    return { id: p.id, action: p.action };
+  }
+  if (!p.steps || !p.observation || p.id !== undefined) throw Error("run/start need an observation and steps, not an id.");
+  const exact = (t: Static<typeof target>) => {
+    if (![t.role, t.label, t.placeholder, t.test_id].some(Boolean) || (t.name && !t.role) || Object.values(t).some(s => !s?.trim()))
+      throw Error("Use a named role, label, placeholder or test_id for a flow target.");
+    return { ...t, exact: true };
+  };
+  const check = (v: Static<typeof condition>) => validateWait({ action: "verify", conditions: [{ ...v, target: exact(v.target) }] }, true).conditions[0];
+  const steps = p.steps.map((s): Step => {
+    if (s.action === "wait") {
+      if (!s.expect || s.when || s.target || s.text !== undefined) throw Error("A wait step takes only expect.");
+      return { before: [], expect: check(s.expect) };
+    }
+    if (!s.target || !(s.target.name || s.target.label || s.target.placeholder || s.target.test_id))
+      throw Error("Input needs a named or explicitly identified control, not a role alone.");
+    if (s.action === "fill" ? !s.text || s.expect !== undefined || s.text.trim() !== s.text : !s.expect || s.text !== undefined)
+      throw Error("fill needs target and unpadded text only; enter and click need target and expect. Each may add when.");
+    const target = exact(s.target);
+    const action = validateWebAction(s.action === "fill" ? { action: "fill", target, text: s.text } :
+      s.action === "enter" ? { action: "press", target, key: "Enter" } : { action: "click", target });
+    const before: UiCondition[] = [{ target, is: "visible" }, { target, is: "enabled" }];
+    if (s.when) before.push(check(s.when));
+    const expect = s.action === "fill" ? { target, value: s.text } : check(s.expect!);
+    return { action, before, expect };
+  });
+  // Between a fill and Enter the field can change. Recheck the value at dispatch even if the caller
+  // did not specify a when clause. Never press Enter on a different field by implicit continuation.
+  for (let i = 1; i < steps.length; i++) {
+    const previous = steps[i - 1], next = steps[i];
+    if (previous.action?.action !== "fill" || next.action?.action !== "press") continue;
+    const field = previous.action.target!;
+    if (!isDeepStrictEqual(field, next.action.target)) throw Error("After fill, enter must target the same field.");
+    if (!next.before.some(c => c.value === previous.expect.value && isDeepStrictEqual(c.target, field))) next.before.push(previous.expect);
+  }
+  return { action: p.action, observation: p.observation, plan: { steps, timeout: p.timeout_ms ?? 5000, interval: p.interval_ms ?? 60, stable: p.stable ?? 1 } };
+}
+
+export interface FlowReceipt {
+  id: string; outcome: "running" | "verified" | "stopped" | "cancelled" | "timed_out" | "unknown";
+  phase: FlowTick["phase"]; verified_steps: number; total: number; samples: number; elapsed_ms: number;
+  action_attempts: ActionAttempt[]; reason?: string;
+}
+interface Job { window: string; abort: AbortController; receipt: FlowReceipt; started: number; done: Promise<void> }
+
+/** The deadline also covers time queued behind a different operation. A cancelled queue entry drains
+ * without dispatch, and any input already in flight remains uncertain. */
+async function boundedTick(worker: FlowWorker, tick: FlowTick, signal: AbortSignal): Promise<FlowReply> {
+  signal.throwIfAborted();
+  let cancel!: () => void;
+  const aborted = new Promise<never>((_, reject) => { cancel = () => reject(signal.reason); });
+  signal.addEventListener("abort", cancel, { once: true });
+  try { return await Promise.race([worker(tick, signal), aborted]); }
+  finally { signal.removeEventListener("abort", cancel); }
+}
+
+/** Local executor. No autonomous plan is sent to the page: each dispatch requires a fresh host decision.
+ * Only short probes occupy the session queue; unrelated work can proceed between them. */
+export class BrowserFlows {
+  private readonly jobs = new Map<string, Job>();
+  busy(window: string) { return [...this.jobs.values()].some(j => j.window === window && j.receipt.outcome === "running"); }
+  pending() {
+    return [...this.jobs.values()].filter(j => j.receipt.outcome === "running").map(j => ({ kind: "computer" as const,
+      summary: `Browser flow ${j.receipt.verified_steps}/${j.receipt.total}`, startedAt: j.started, state: "open" as const, wakes: false as const }));
+  }
+  start(window: string, revision: string, plan: FlowPlan, worker: FlowWorker, signal?: AbortSignal): string {
+    if (signal?.aborted) throw Error("Cancelled before start.");
+    if (this.busy(window)) throw Error("This window already has a flow. Wait or cancel it first.");
+    if (this.pending().length >= 4) throw Error("Four browser flows are already active.");
+    for (const [id, j] of this.jobs) if (this.jobs.size >= 16 && j.receipt.outcome !== "running") this.jobs.delete(id);
+    const id = randomUUID();
+    const receipt: FlowReceipt = { id, outcome: "running", phase: "ready", verified_steps: 0, total: plan.steps.length,
+      samples: 0, elapsed_ms: 0, action_attempts: [] };
+    const job: Job = { window, receipt, started: Date.now(), abort: new AbortController(), done: Promise.resolve() };
+    this.jobs.set(id, job);
+    job.done = this.execute(job, revision, plan, worker, signal);
+    return id;
+  }
+  private async execute(job: Job, revision: string, plan: FlowPlan, worker: FlowWorker, caller?: AbortSignal) {
+    const r = job.receipt, start = performance.now(), deadline = start + plan.timeout;
+    const timer = setTimeout(() => job.abort.abort("timeout"), plan.timeout);
+    const signal = caller ? AbortSignal.any([caller, job.abort.signal]) : job.abort.signal;
+    const stop = (outcome: FlowReceipt["outcome"], reason: string) => { r.outcome = outcome; r.reason = reason; };
+    const expired = () => {
+      if (signal.aborted || performance.now() >= deadline) {
+        const late = signal.reason === "timeout" || performance.now() >= deadline;
+        stop(late ? "timed_out" : "cancelled", late ? "Flow deadline reached." : "Cancelled.");
+        return true;
+      }
+      return false;
+    };
+    try {
+      for (const step of plan.steps) {
+        r.phase = step.action ? "ready" : "verify";
+        let matches = 0;
+        while (!expired()) {
+          const sending = r.phase === "send";
+          const attempt = sending ? { ...browserAttempt(step.action!, undefined, "unknown"), step: r.verified_steps } : undefined;
+          if (attempt) r.action_attempts.push(attempt); else r.samples++;
+          const reply = await boundedTick(worker, { revision, step, phase: r.phase, budget: Math.max(1, Math.floor(deadline - performance.now())) }, signal);
+          if (reply.state === "unknown") return stop("unknown", reply.reason ?? "Uncertain application state.");
+          if (reply.state === "stop") {
+            if (attempt) attempt.outcome = "refused";
+            return stop("stopped", reply.reason ?? "Page changed.");
+          }
+          if (sending) {
+            if (reply.state !== "sent") return stop("unknown", "Unexpected dispatch result.");
+            Object.assign(attempt!, browserAttempt(step.action!, undefined, "delivered"), { step: r.verified_steps });
+            r.phase = "verify"; matches = 0;
+            continue;
+          }
+          if (expired()) return;
+          if (reply.state !== "matched" && reply.state !== "pending") return stop("unknown", "Invalid observation.");
+          matches = reply.state === "matched" ? matches + 1 : 0;
+          if (matches >= plan.stable) {
+            if (r.phase === "ready") { r.phase = "send"; continue; }
+            r.verified_steps++; break;
+          }
+          await delay(plan.interval, undefined, { signal });
+        }
+        if (r.outcome !== "running") return;
+      }
+      r.outcome = "verified";
+    } catch {
+      if (r.phase === "send") stop("unknown", "Input may have reached the page.");
+      else if (!expired()) stop("unknown", "Page observation failed.");
+    } finally {
+      clearTimeout(timer); r.elapsed_ms = Math.round(performance.now() - start);
+    }
+  }
+  async control(id: string, action: "status" | "wait" | "cancel", signal?: AbortSignal): Promise<FlowReceipt> {
+    const job = this.jobs.get(id);
+    if (!job) throw Error("Unknown or expired flow id for this session.");
+    const cancel = () => job.abort.abort("cancel");
+    if (action === "cancel" || (action === "wait" && signal?.aborted)) cancel();
+    if (action !== "status") {
+      signal?.addEventListener("abort", cancel, { once: true });
+      try { await job.done; } finally { signal?.removeEventListener("abort", cancel); }
+    }
+    const receipt = structuredClone(job.receipt);
+    if (receipt.outcome === "running") receipt.elapsed_ms = Math.max(0, Date.now() - job.started);
+    return receipt;
+  }
+  async cancelAll(clear = false) {
+    const jobs = [...this.jobs.values()];
+    for (const j of jobs) j.abort.abort("cancel");
+    await Promise.all(jobs.map(j => j.done));
+    if (clear) this.jobs.clear();
+  }
+}

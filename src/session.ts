@@ -20,6 +20,7 @@ import { screenRect, elementRegion, windowImageMapping, windowRegion, nativeClic
 import { observationSource, sourceIdentity, type ObservationSource, type SourceIdentity, type NativePlatform } from "./observation-source.ts";
 import { actionCapability, type ActionCapability } from "./action-capability.ts";
 import { browserAttempt, nativeAttempt, type ActionAttempt } from "./action-attempt.ts";
+import type { FlowReply, FlowTick } from "./browser-flow.ts";
 import { DEFAULT_MAX_LONG_EDGE, FULL_RESOLUTION, nativeImageCap, type CuaVisionSettings } from "./cua-image-settings.ts";
 import { REMOTE_DESKTOP_DISPLAY, type DisplayMode } from "./display-mode.ts";
 import { WEBVIEW2_DEBUGGING, type MachineHost, type ProcessHealth, type TextLine } from "./machine-host.ts";
@@ -102,6 +103,8 @@ export interface Driver {
   windowCrop?: boolean;
   /** The runtime may hold windows with claim_window, so other agents' driver processes refuse input into them. */
   windowClaims?: boolean;
+  /** The human has stopped further input on this desktop. */
+  readonly inputStopped?: boolean;
   /** The name other agents see on a window this session holds. */
   holder?(): string;
   /** Human-only native presentation, owned by this driver and never an input route. */
@@ -1812,6 +1815,32 @@ export class ComputerSession {
       const result = await this.webFailure(entry, failure, true, signal, label, typedText);
       return { ...result, details: { ...result.details, ...evidence(result.details.status === "unknown" ? "unknown" : "refused") } };
     }
+  }
+
+  /** Recheck lifetime, ownership and permission on every tick. Only the first probe spends a DOM observation. */
+  flowTick(ref: string, first: string | undefined, tick: FlowTick, signal: AbortSignal): Promise<FlowReply> {
+    return this.queue<FlowReply>(async () => {
+      signal.throwIfAborted();
+      // Cancelling an in-flight identity query would close the shared peer and drop every marker. Let this
+      // read-only check drain on the session queue, but never start a probe or input after cancellation.
+      const entry = await this.current(ref);
+      signal.throwIfAborted();
+      if (!entry?.owned || !entry.web || this.driver.inputStopped || !this.inputAllowed(entry) || this.scope.launchedOnly ||
+          (this.driver.windowClaims && !this.claims.has(entry.target.window_id)))
+        return { state: "stop", reason: "This flow needs a session-owned local browser with current permission." };
+      if (first !== undefined) {
+        if (entry.dom?.id !== first || entry.dom.page.flowRevision !== tick.revision)
+          return { state: "stop", reason: "The starting DOM observation expired." };
+        entry.dom = undefined; entry.observation = undefined; entry.detail = undefined; entry.windowState = undefined;
+      } else if (entry.dom || entry.observation) return { state: "stop", reason: "Another observation replaced the flow." };
+      const sending = tick.phase === "send";
+      if (sending) await this.activity(entry, { kind: "action" }, signal, undefined, undefined, tick.step.action?.action);
+      signal.throwIfAborted();
+      if (this.driver.inputStopped || !this.inputAllowed(entry)) return { state: "stop", reason: "Permission revoked." };
+      const result = await entry.web.request<FlowReply>("flow", tick, signal, tick.budget);
+      if (signal.aborted || !this.inputAllowed(entry)) return { state: "unknown", reason: "Observation or input interrupted." };
+      return result;
+    });
   }
 
   /** Whether this window is a browser this session opened or attached, whose pages Playwright drives. */

@@ -175,6 +175,8 @@ export interface WebTab {
 export interface WebDialog { type: string; message: string; default_value?: string }
 /** Page state returned with every snapshot or action. `events` lists tab and dialog events since the previous snapshot. */
 export interface WebPage {
+  /** Internal document binding for short, same-page flows on disposable browsers only. */
+  flowRevision?: string;
   url: string; title: string; snapshot: string; tabs: WebTab[]; active?: string; dialog?: WebDialog; events: string[]; downloads?: WebDownload[];
   /** Warnings, errors and failed requests since the previous snapshot; `omitted` counts newer entries beyond the shown limit. */
   log?: { entries: WebLogEntry[]; omitted: number };
@@ -509,7 +511,11 @@ export class WebBrowser {
     if (!this.alive) return Promise.reject(new WebError("The browser worker is gone. Open a new browser."));
     const id = ++this.serial;
     return new Promise<T>((resolve, reject) => {
-      const lost = (message: string) => { this.pending.delete(id); settle(); reject(new WebError(message, false, true)); };
+      const lost = (message: string) => {
+        this.pending.delete(id); settle();
+        if (op === "flow" && this.child.stdin.writable) this.child.stdin.write(JSON.stringify({ cancelFlow: id }) + "\n");
+        reject(new WebError(message, false, true));
+      };
       const abort = () => lost("Cancelled after the browser received the request; it may still complete.");
       const timer = setTimeout(() => lost("The browser worker did not answer in time; the request may still complete."), timeoutMs);
       const settle = () => { clearTimeout(timer); signal?.removeEventListener("abort", abort); };

@@ -14,6 +14,7 @@ import { ATTACH_APPROVAL_MS, parseBrowserCommandLine } from "./browser-command-l
 import { AgentProfileInUseError, lockAgentProfile } from "./agent-profile-lock.ts";
 import type { WebAction, WebDownload, WebEvaluation, WebLaunchOptions, WebLogEntry, WebSnapshotOptions, WebTab, WebTarget, WebTimelineEvent } from "./web-browser.ts";
 import type { ConditionResult, UiCondition } from "./ui-conditions.ts";
+import type { FlowReply, FlowTick } from "./browser-flow.ts";
 import { ariaTreeFromYaml, matchesAriaTemplate } from "./aria-match.ts";
 import { elementRect, framePoint, matchesViewport, pageImageSize, type CssBox, type Derive, type PageFrame, type PageGeometry } from "./web-geometry.ts";
 
@@ -495,8 +496,16 @@ function logSince() {
   return fresh.length ? { log: { entries: fresh.slice(0, LOG_SHOWN), omitted: Math.max(0, fresh.length - LOG_SHOWN) } } : {};
 }
 
+/** A reload of the same URL, a popup (even one already closed) or a download breaks the binding. */
+function flowRevision(): string | undefined {
+  if (!profile || attached || !active || active.dialog || active.page.isClosed() || !/^https?:\/\//.test(active.page.url())) return;
+  return [active.id, active.frameRevision, serial, tabs.length, downloads.length].join(":");
+}
+
 async function snapshot({ target, boxes, depth, log: wantLog }: WebSnapshotOptions, evaluation?: WebEvaluation) {
+  const revision = flowRevision();
   const base = () => ({ tabs: listTabs(), ...(active ? { active: active.id } : {}), events: events.splice(0),
+    ...(revision && revision === flowRevision() ? { flowRevision: revision } : {}),
     ...(downloads.length ? { downloads: downloads.map(item => ({ ...item.info })) } : {}), ...logSince(),
     ...(wantLog ? { history: { entries: [...log], first_seq: log[0]?.seq ?? logSeq + 1, dropped: Math.max(0, logSeq - log.length) } } : {}),
     ...(evaluation ? { evaluation } : {}) });
@@ -750,6 +759,56 @@ async function check({ conditions }: { conditions: UiCondition[] }): Promise<Con
     }
   }));
 }
+/** One read-only probe or one guarded dispatch. No plan, polling loop or automatic retry lives in this worker. */
+async function flow(tick: FlowTick, signal: AbortSignal): Promise<FlowReply> {
+  const { revision, phase, step } = tick;
+  const deadline = performance.now() + tick.budget;
+  const stop = (reason: string): FlowReply => ({ state: "stop", reason });
+  const changed = () => signal.aborted || performance.now() >= deadline || !revision || revision !== flowRevision();
+  if (changed()) return stop("Tab, document or permission changed.");
+  const tab = current(), page = tab.page;
+  const blocked = async () => changed() || await untilDialog(tab, page.evaluate(() =>
+    document.visibilityState !== "visible" || Array.from(document.querySelectorAll('dialog[open], [aria-modal="true"], [role="dialog"], [role="alertdialog"]'))
+      .some(el => el.getClientRects().length > 0 && getComputedStyle(el).visibility !== "hidden"))) !== false || changed();
+  let attempted = false;
+  try {
+    if (await blocked()) return stop("Page hidden, changed or blocked by a dialog.");
+    const conditions = phase === "verify" ? [step.expect] : [...step.before, step.expect];
+    const sample = await untilDialog(tab, check({ conditions }));
+    if (sample === "dialog" || changed()) return stop("Tab, document or dialog changed.");
+    if (sample.some(c => c.verdict === "unknown")) return stop("Ambiguous target or unreadable condition.");
+    const satisfied = sample.at(-1)?.verdict === "satisfied";
+    if (phase === "verify") return { state: satisfied ? "matched" : "pending" };
+    if (satisfied) return stop("Expected state already present before dispatch; no input sent for this step.");
+    if (sample.slice(0, -1).some(c => c.verdict !== "satisfied"))
+      return phase === "send" ? stop("Precondition changed before dispatch.") : { state: "pending" };
+    if (phase === "ready") return { state: "matched" };
+    const action = step.action;
+    if (phase !== "send" || !action?.target || !["fill", "click", "press"].includes(action.action) ||
+        (action.action === "press" && action.key !== "Enter")) return stop("Unsupported input.");
+    // Bind one concrete element, not a locator which could resolve anew on a replacement document.
+    const elements = await untilDialog(tab, locate(page, action.target).elementHandles());
+    if (elements === "dialog") return stop("Dialog before dispatch.");
+    try {
+      if (elements.length !== 1) return stop("Target lost or ambiguous before dispatch.");
+      const element = elements[0];
+      const sensitive = await untilDialog(tab, element.evaluate(el => !(el instanceof Element) || !el.isConnected ||
+        !!el.closest('input[type="password" i],input[type="file" i],[autocomplete="one-time-code" i],[autocomplete^="cc-" i]')));
+      if (sensitive !== false || await blocked()) return stop("Sensitive control, dialog or changed page.");
+      const timeout = Math.min(1000, Math.floor(deadline - performance.now()));
+      if (changed() || timeout < 1) return stop("Stopped before dispatch.");
+      pageFrame = undefined;
+      attempted = true;
+      const result = await untilDialog(tab, action.action === "fill" ? element.fill(action.text!, { timeout }) :
+        action.action === "press" ? element.press("Enter", { timeout }) : element.click({ timeout }));
+      if (result === "dialog" || changed()) return { state: "unknown", reason: "Page changed during input; inspect it before deciding." };
+      return { state: "sent" };
+    } finally { await Promise.allSettled(elements.map(element => element.dispose())); }
+  } catch {
+    return attempted ? { state: "unknown", reason: "Input may have reached the target." } : stop("Target could not be checked.");
+  }
+}
+
 /** The page's viewport size in device pixels and the scroll, DPR and zoom behind it, measured in the main frame. */
 async function measure(page: Page): Promise<PageGeometry & { zoom: number }> {
   return page.evaluate(() => ({ dpr: devicePixelRatio, scrollX, scrollY, innerWidth, innerHeight, zoom: visualViewport?.scale ?? 1 }));
@@ -937,23 +996,31 @@ const operations: Record<string, (args: never) => Promise<unknown>> = { open, ap
 const input = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
 // A cancelled request may still be running. Never let close overtake an unfinished open or approval.
 let operationsTail: Promise<void> = Promise.resolve();
+const flowStops = new Map<number, AbortController>();
 input.on("line", line => {
+  // Cancellation must not wait behind the very operation it is stopping.
+  let request: { id: number; op: string; args: never; cancelFlow?: number };
+  try { request = JSON.parse(line); } catch { process.stdout.write(JSON.stringify({ error: { message: "Invalid worker request." } }) + "\n"); return; }
+  if (request?.cancelFlow !== undefined) { flowStops.get(request.cancelFlow)?.abort(); return; }
+  const controller = request?.op === "flow" ? new AbortController() : undefined;
+  if (controller) flowStops.set(request.id, controller);
   operationsTail = operationsTail.then(async () => {
-    let id: unknown;
+    let id: number | undefined;
     try {
-      const request = JSON.parse(line) as { id: unknown; op: string; args: never };
       id = request.id;
-      const operation = Object.hasOwn(operations, request.op) ? operations[request.op] : undefined;
+      const operation = controller ? (args: never) => flow(args, controller.signal)
+        : Object.hasOwn(operations, request.op) ? operations[request.op] : undefined;
       if (!operation) throw new Error(`Unknown browser operation: ${request.op}`);
       process.stdout.write(JSON.stringify({ id, value: await operation(request.args) }) + "\n");
     } catch (error) {
       const failure = error instanceof Error ? error : new Error(String(error));
       process.stdout.write(JSON.stringify({ id, error: { name: failure.name, message: failure.message,
         ...(failure instanceof AgentProfileInUseError ? { code: failure.code } : {}) } }) + "\n");
-    }
+    } finally { if (controller) flowStops.delete(request.id); }
   });
 });
 input.on("close", () => {
+  for (const controller of flowStops.values()) controller.abort();
   operationsTail.then(() => close()).catch(error => {
     process.stderr.write(`Owned browser cleanup failed: ${error instanceof Error ? error.message : String(error)}\n`);
     process.exitCode = 1;

@@ -6,6 +6,7 @@ import { WATCH_DEFAULTS } from "./watch.ts";
 import type { PixelBox } from "./pixel-diff.ts";
 import { ShortAddresses, SHORT_REFERENCE } from "./short-addresses.ts";
 import { parseComputerViews } from "./computer-views.ts";
+import { BrowserFlows, flowRequest, type FlowReceipt } from "./browser-flow.ts";
 import { checkedName, type ProcessHealth } from "./machine-host.ts";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { execFile } from "node:child_process";
@@ -376,12 +377,19 @@ export class ComputerResources {
   private readonly sandboxes = new Map<string, OpenedSandbox>();
   private readonly sandboxWork = new Map<string, { summary: string; startedAt: number }>();
 
+  private readonly flows = new BrowserFlows();
+  private flowEpoch = 0;
+  cancelFlows(clear = false) {
+    this.flowEpoch++; // Invalidate a start still resolving the observation's owner.
+    return this.flows.cancelAll(clear);
+  }
+
   /** Current resources, not the native runtime itself, hold the agent awake. */
   pendingWork() {
     const sessions = new Set([this.local, ...[...this.machines.values()].map(item => item.session),
       ...[...this.sandboxes.values()].map(item => item.session), ...this.closingSessions]);
     const sandboxes = [...this.sandboxWork.values()].map(work => ({ kind: "computer" as const, ...work, state: "open" as const, wakes: false as const }));
-    return [...sandboxes, ...[...sessions].flatMap(session => session?.pendingBrowsers() ?? [])];
+    return [...sandboxes, ...this.flows.pending(), ...[...sessions].flatMap(session => session?.pendingBrowsers() ?? [])];
   }
   /** Started remote machines by name. The local machine is the session getSession returns. */
   private readonly machines = new Map<string, OpenedMachine>();
@@ -423,7 +431,8 @@ export class ComputerResources {
     return (await this.machineSession(cwd, machine, signal)).beginDesktopActivity(intent, signal);
   }
 
-  endDesktopActivity(machine: string): Promise<DesktopActivityStatus> {
+  async endDesktopActivity(machine: string): Promise<DesktopActivityStatus> {
+    if (machine === LOCAL_MACHINE) await this.cancelFlows();
     return this.openHost(machine)?.desktopActivity?.end("completed") ?? Promise.resolve("inactive");
   }
 
@@ -556,8 +565,10 @@ export class ComputerResources {
   }
   /** The owner of a window, or of one machine's display. */
   private async route(cwd: string, target: ObservationTarget, signal?: AbortSignal): Promise<Owner> {
-    if (target.window_ref !== undefined)
+    if (target.window_ref !== undefined) {
+      if (this.flows.busy(target.window_ref)) throw new ComputerRequestError("This window is running a browser flow. Wait or cancel it before using the window.");
       return this.owner(cwd, session => session.hasWindow(target.window_ref), "Unknown or closed window reference. Search computer:machine/<name>/windows again.");
+    }
     // That machine's session refuses a display reference it did not list, after its own mode check, without native work.
     return { session: await this.machineSession(cwd, target.machine, signal), machine: target.machine };
   }
@@ -627,6 +638,7 @@ export class ComputerResources {
    * result lists each released part and how its cleanup ended.
    */
   private async closeMachine(name: string): Promise<ComputerResult> {
+    if (name === LOCAL_MACHINE) await this.cancelFlows(true);
     await this.openHost(name)?.desktopActivity?.end("interrupted");
     const sandboxes = [...this.sandboxes.values()].filter(sandbox => (sandbox.machine ?? LOCAL_MACHINE) === name);
     const parts = await Promise.all(sandboxes.map(sandbox => this.closeSandbox(sandbox).then(result => [computerSource("sandbox", sandbox.ref), result] as const,
@@ -705,6 +717,7 @@ export class ComputerResources {
    * used by computer:session close and when Pi shuts down. The result lists each part and how its cleanup ended.
    */
   async closeAll(): Promise<ComputerResult> {
+    await this.cancelFlows(true);
     await Promise.allSettled([...this.opening]);
     const names = [...new Set([...this.machines.keys(), ...[...this.sandboxes.values()].map(sandbox => sandbox.machine ?? LOCAL_MACHINE)])].filter(name => name !== LOCAL_MACHINE);
     const results = await Promise.all([...names.map(name => this.closeMachine(name)), this.closeMachine(LOCAL_MACHINE)]);
@@ -1224,6 +1237,32 @@ export class ComputerResources {
     const result = management ? await session.manageWindow(window, id, management, signal) : await session.restoreWindow(window, id, signal);
     return this.stamp(place, ComputerResources.watched(result, session.markWatches(window, String(action), started, performance.now())));
   }
+  /** Only a live DOM observation from this local session can start a bounded same-page flow. */
+  async flow(raw: unknown, cwd: string, signal?: AbortSignal): Promise<FlowReceipt> {
+    if (!this.fast) throw new ComputerRequestError("Browser flows need the fast trial.");
+    const request = flowRequest(raw);
+    if ("id" in request) return this.flows.control(request.id, request.action, signal);
+    const address = this.address(request.observation);
+    if (address.kind !== "observation" || address.hint) throw new ComputerRequestError("Give a current page observation, not a window or ref.");
+    const snapshot = this.snapshot(address.ref), window = snapshot.target.window_ref;
+    const revision = snapshot.result.details.dom?.flowRevision;
+    if (!window || !revision || this.remoteWindow(window)) throw new ComputerRequestError("Read the current page of a local disposable browser first.");
+    const epoch = this.flowEpoch;
+    const { session } = await this.route(cwd, snapshot.target, signal);
+    if (epoch !== this.flowEpoch) throw new ComputerRequestError("Cancelled before starting the flow.");
+    if (session !== this.local || !session.isBrowserWindow(window) || !this.grantsAuthority(address))
+      throw new ComputerRequestError("Stale browser observation. Read again.");
+    const mode = this.getMode();
+    let initial: string | undefined = address.ref;
+    const id = this.flows.start(window, revision, request.plan, (tick, stop) => {
+      if (mode !== this.getMode()) return Promise.resolve({ state: "stop", reason: "Computer mode changed." });
+      const first = initial; initial = undefined;
+      return session.flowTick(window, first, tick, stop);
+    }, signal);
+    this.retireWindow(window);
+    return this.flows.control(id, request.action === "start" ? "status" : "wait", signal);
+  }
+
   /**
    * Run one page operation (navigation, tabs, dialogs, files, page code) in a browser window by its address. The
    * window's earlier observations retire, and the page's next snapshot becomes its current observation.
