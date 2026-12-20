@@ -3,7 +3,7 @@ import { connect, type Socket } from "node:net";
 import { connectRelay, type RelayCredentials } from "./relay-auth.ts";
 import { createInterface } from "node:readline";
 import type { Readable, Writable } from "node:stream";
-import type { WindowTarget } from "./session.ts";
+import type { PopupHint, WindowTarget } from "./session.ts";
 import { powershellOf, type CommandRunner } from "./runner.ts";
 import { identityScriptPath } from "./windows-ssh.ts";
 
@@ -60,7 +60,7 @@ export function remoteIdentityPeer(port: number, host = "127.0.0.1", relay?: Rel
 export class WindowIdentity {
   private channel?: IdentityChannel;
   private exited?: Promise<void>;
-  private pending?: { flow: boolean; resolve(value: string | undefined): void; reject(error: Error): void };
+  private pending?: { flow: boolean; report?: (hint: PopupHint) => void; resolve(value: string | undefined): void; reject(error: Error): void };
 
   constructor(private readonly connect: IdentityConnector) {}
 
@@ -79,15 +79,18 @@ export class WindowIdentity {
       this.pending = undefined;
       if (!pending) return;
       try {
-        const state = JSON.parse(line) as { identity?: string | null; error?: string; flow_ready?: boolean };
+        const state = JSON.parse(line) as { identity?: string | null; error?: string; flow_ready?: boolean; popup_hint?: unknown };
         if (state.error) pending.reject(new Error(state.error));
-        else pending.resolve(pending.flow && state.flow_ready !== true ? undefined : state.identity ?? undefined);
+        else {
+          if (state.identity && (state.popup_hint === "dialog" || state.popup_hint === "open_with")) pending.report?.(state.popup_hint);
+          pending.resolve(pending.flow && state.flow_ready !== true ? undefined : state.identity ?? undefined);
+        }
       } catch { pending.reject(new Error("Invalid window identity response.")); }
     });
   }
 
   /** Create a private lifetime marker on discovery, or check one without recreating it. Calls must be serialized. */
-  async identify(target: WindowTarget, create: boolean, signal?: AbortSignal, flow = false): Promise<string | undefined> {
+  async identify(target: WindowTarget, create: boolean, signal?: AbortSignal, flow = false, report?: (hint: PopupHint) => void): Promise<string | undefined> {
     if (signal?.aborted) throw new Error("Cancelled before window identity check.");
     await this.start();
     if (signal?.aborted) throw new Error("Cancelled before window identity check.");
@@ -102,9 +105,9 @@ export class WindowIdentity {
         };
         const abort = () => finish(new Error("Cancelled during window identity check."));
         const timer = setTimeout(() => finish(new Error("Window identity check timed out.")), 15_000);
-        this.pending = { flow, resolve: value => finish(undefined, value), reject: error => finish(error) };
+        this.pending = { flow, report, resolve: value => finish(undefined, value), reject: error => finish(error) };
         signal?.addEventListener("abort", abort, { once: true });
-        this.channel!.input.write(JSON.stringify({ ...target, create, ...(flow ? { flow: true } : {}) }) + "\n", error => {
+        this.channel!.input.write(JSON.stringify({ ...target, create, ...(flow ? { flow: true } : {}), ...(report ? { popup_hint: true } : {}) }) + "\n", error => {
           if (error) finish(error);
         });
       });

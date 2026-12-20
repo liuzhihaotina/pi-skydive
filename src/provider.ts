@@ -90,6 +90,7 @@ export function presentComputerResult(result: ComputerResult, full = false, comp
   // Every routed receipt names the machine (and sandbox) it ran on.
   const lines = [`Computer ${d.status} (${d.mode})${d.machine ? ` on ${d.machine}${d.sandbox ? `, sandbox ${d.sandbox}` : ""}` : ""}`];
   if (d.window_ref) lines.push(`Window: ${computerSource("window", d.window_ref)}`);
+  if (d.mode === "yolo" && d.popup_hint) lines.push(`At capture: a separate ${d.popup_hint === "open_with" ? "Windows Open With picker" : "dialog"} may be in front, outside this window image. Stop app input; use computer_popup inspect. Not proof of ownership.`);
   if (d.action_attempts?.length) lines.push(`action_attempts: ${JSON.stringify(d.action_attempts)}`);
   if (d.viewport) lines.push(`Viewport: ${d.viewport.source}; points on it are pixels of its ${d.viewport.image.width}x${d.viewport.image.height} image`);
   if (d.window_state_id && d.status === "observed") {

@@ -7,6 +7,7 @@ import type { PixelBox } from "./pixel-diff.ts";
 import { ShortAddresses, SHORT_REFERENCE } from "./short-addresses.ts";
 import { parseComputerViews } from "./computer-views.ts";
 import { WindowFlows, flowRequest, type FlowReceipt } from "./window-flow.ts";
+import { popupRequest, type PopupReceipt } from "./windows-popup.ts";
 import { NativeFlow } from "./native-flow.ts";
 import { captureLayout, PixelMatcher, VisualFlow } from "./visual-flow.ts";
 import { RegionObserver } from "./visual-memory.ts";
@@ -392,6 +393,7 @@ export class ComputerResources {
   private flowEpoch = 0;
   cancelFlows(clear = false) {
     this.flowEpoch++; // Invalidate a start still resolving the observation's owner.
+    this.local?.cancelPopups();
     return this.flows.cancelAll(clear);
   }
 
@@ -982,7 +984,8 @@ export class ComputerResources {
       if (view.kind === "dom") return this.remember({ window_ref: address.ref }, await session.observeDom(address.ref, view.options, signal));
       if (view.kind !== "overview") throw new ComputerRequestError("Read an overview of the window, then element views on its returned observation address.");
       const displayedImage = view.capture.granularity === "image" && !view.changes && !view.ocr && !view.regions;
-      return this.remember({ window_ref: address.ref }, await session.observe(address.ref, signal, undefined, undefined, undefined, view.capture, view.changes), displayedImage);
+      return this.remember({ window_ref: address.ref }, await session.observe(address.ref, signal, undefined, undefined, undefined, view.capture, view.changes,
+        this.fast && session === this.local && process.platform === "win32"), displayedImage);
     }
     if (address.kind === "display") {
       if (view.kind !== "overview" || Object.keys(view.capture).some(key => key !== "maxLongEdge" && key !== "scale"))
@@ -1260,6 +1263,27 @@ export class ComputerResources {
     const result = management ? await session.manageWindow(window, id, management, signal) : await session.restoreWindow(window, id, signal);
     return this.stamp(place, ComputerResources.watched(result, session.markWatches(window, String(action), started, performance.now())));
   }
+  /** The system picker is not a child of the application, and often has no entry in list_windows. */
+  async popup(raw: unknown, cwd: string, signal?: AbortSignal): Promise<PopupReceipt> {
+    if (!this.fast || this.getMode() !== "yolo") throw new ComputerRequestError("External popups need desktop-wide permission in the fast trial. Respect Safe mode.");
+    const request = popupRequest(raw), epoch = this.flowEpoch;
+    const session = await this.machineSession(cwd, LOCAL_MACHINE, signal);
+    if (epoch !== this.flowEpoch || signal?.aborted || this.getMode() !== "yolo" || session !== this.local)
+      throw new ComputerRequestError("Popup request cancelled before admission.");
+    const result = await session.popup(request, signal);
+    // WPS may reuse the same HWND and change tabs. A successful open (even one needing no
+    // picker input), or a possible partial dispatch, cannot leave the old document's refs live.
+    if (request.action === "resolve" && (result.outcome === "verified" || result.outcome === "unknown")) {
+      for (const { target, result: saved } of [...this.snapshots.values()]) {
+        const ref = target.window_ref;
+        if (ref && session.hasWindow(ref) && /^(?:wps(?:\.exe)?|wps office)$/i.test(String(saved.details.state?.app_name))) {
+          this.retireWindow(ref); this.needsRead.add(ref);
+        }
+      }
+    }
+    return result;
+  }
+
   /** Only a current local observation authorizes its own kind of flow. No backend fallback. */
   async flow(raw: unknown, cwd: string, signal?: AbortSignal): Promise<FlowReceipt> {
     if (!this.fast) throw new ComputerRequestError("Window flows need the fast trial.");

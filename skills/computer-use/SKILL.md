@@ -34,6 +34,12 @@ For a series of actions, use `computer_session` to begin on the host machine bef
 - Put several known steps into one Codemode script that checks each receipt and stops at a refusal or an unknown outcome.
 - Each input call returns after its change list: about 0.2 s on a light page, up to 2 s on a heavy animated one. Against a moving target, send the whole manoeuvre as one `computer_timeline` planned from a measured motion model, not as a loop of short calls.
 
+### External Windows dialogs (fast trial)
+
+A system picker may have no title and may be absent from both the application image and the window list. A foreground hint is not authorization. In desktop-wide mode use `computer_popup` with `action:"inspect"` before deciding; do not send blind Enter/Escape or trigger third-party screenshot shortcuts. In Safe mode do not reach outside the owned window.
+
+For a known, trusted local `.docx` intended for WPS Office, use `computer_popup` with `action:"arm",app:"WPS Office",file:<absolute Windows path>` **before** one authorized file open. Only after that open, resolve its single-use ticket with `action:"resolve",ticket:<ticket>` in the same turn. No intervening or concurrent opens. Never open the file again just to obtain a ticket. The picker reveals only the suffix. If intent is unclear, the dialog predates the task, or a person intervenes, stop. The only supported confirmation is Just once, never Always. Continue only after exact document verification and a fresh window read. Never auto-approve UAC, login, permissions, overwrite, payment or deletion.
+
 ## Check
 
 - Read the receipt before the next step. `delivered` is not proof the app responded; check the change list and verify the intended effect separately.

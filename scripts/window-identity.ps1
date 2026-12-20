@@ -11,6 +11,18 @@ public static class PiWindowIdentity {
     [DllImport("user32.dll", CharSet=CharSet.Unicode, SetLastError=true)] public static extern bool SetProp(IntPtr hwnd, string name, IntPtr value);
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr RemoveProp(IntPtr hwnd, string name);
 
+    // An optional foreground hint on the post-capture identity check. Never input authority.
+    [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] private static extern int GetClassName(IntPtr h, System.Text.StringBuilder name, int size);
+    public static string PopupHint(IntPtr hwnd) {
+        IntPtr front = GetForegroundWindow();
+        if (front == IntPtr.Zero || front == hwnd || !IsWindowVisible(front)) return null;
+        var name = new System.Text.StringBuilder(64);
+        if (GetClassName(front, name, 64) == 0) return null;
+        if (name.ToString() == "Open With") return "open_with";
+        return name.ToString() == "#32770" || GetWindow(front, 4) == hwnd ? "dialog" : null;
+    }
+
     // For local UIA flows only. No titles, content or other window ids leave this check.
     private delegate bool Visit(IntPtr h, IntPtr state);
     [DllImport("user32.dll")] private static extern bool EnumWindows(Visit visit, IntPtr state);
@@ -56,6 +68,9 @@ try {
                 if ($value -ne 0) { $identity = $key + ':' + $owner + ':' + $value }
             }
             $reply = @{ identity = $identity }
+            if ($request.popup_hint -eq $true -and $null -ne $identity) {
+                $reply.popup_hint = [PiWindowIdentity]::PopupHint($hwnd)
+            }
             if ($request.flow -eq $true) {
                 $reply.flow_ready = $null -ne $identity -and [PiWindowIdentity]::FlowReady($hwnd, $owner) -and ([PiWindowIdentity]::GetProp($hwnd, $key).ToInt64() -eq $value)
             }

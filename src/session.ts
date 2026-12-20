@@ -22,6 +22,7 @@ import { actionCapability, type ActionCapability } from "./action-capability.ts"
 import { browserAttempt, nativeAttempt, type ActionAttempt } from "./action-attempt.ts";
 import type { FlowReply, FlowTick } from "./window-flow.ts";
 import type { NativeFlow } from "./native-flow.ts";
+import { WindowsPopups, type PopupRequest, type PopupReceipt } from "./windows-popup.ts";
 import { captureLayout, type PixelMatcher, type VisualFlow, type VisualStep } from "./visual-flow.ts";
 import type { RegionObserver } from "./visual-memory.ts";
 import { isDeepStrictEqual } from "node:util";
@@ -44,6 +45,7 @@ import { hasPreviewCoverage, markPreview } from "./desktop-activity-preview.ts";
 
 /** Native Windows address. Models use session window references instead. */
 export interface WindowTarget { pid: number; window_id: number }
+export type PopupHint = "open_with" | "dialog";
 /** Safe limits UI access to individually opened session windows; neither mode is an OS sandbox. */
 export type ComputerMode = "safe" | "yolo";
 /** Limits for one agent's session on a desktop that several agents share, such as a shared Windows Sandbox. */
@@ -117,7 +119,7 @@ export interface Driver {
   beginDesktopActivity?(intent: string, signal?: AbortSignal): Promise<DesktopActivityStatus>;
   connectDesktopActivity?(signal?: AbortSignal): Promise<boolean>;
   call(name: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<DriverResult>;
-  identity(target: WindowTarget, create: boolean, signal?: AbortSignal): Promise<string | undefined>;
+  identity(target: WindowTarget, create: boolean, signal?: AbortSignal, report?: (hint: PopupHint) => void): Promise<string | undefined>;
   /** A guarded lifetime check for the one enabled, visible top-level window of a local app. */
   flowWindowReady?(target: WindowTarget, identity: string): Promise<boolean>;
   /**
@@ -217,6 +219,7 @@ export interface ComputerResult {
     dom?: WebDom;
     /** Fresh window capture parts; omitted for non-overview results. */
     granularity?: "image" | "ui" | "full";
+    popup_hint?: PopupHint;
     captured?: { image: boolean; ui: boolean };
     /** A finished sequence, or one still collecting (`running`), such as a watch just started. */
     sequence?: ReturnType<typeof sequenceMetadata> | ReturnType<typeof runningSequenceMetadata>;
@@ -635,10 +638,11 @@ export class ComputerSession {
     if (!this.allowed(entry) || signal?.aborted) return Promise.resolve(undefined);
     return notifyWindowObserver(this.observer, entry.target, entry.identity, entry.visualBounds ?? entry.observation?.bounds, signal, mark, image, action, outcome, typedText);
   }
-  private async current(ref: string, signal?: AbortSignal): Promise<WindowEntry | undefined> {
+  private async current(ref: string, signal?: AbortSignal, report?: (hint: PopupHint) => void): Promise<WindowEntry | undefined> {
     const entry = this.entries.get(ref);
     if (!entry || !this.allowed(entry)) return undefined;
-    if (await this.driver.identity(entry.target, false, signal) === entry.identity) return this.allowed(entry) ? entry : undefined;
+    const identity = report ? await this.driver.identity(entry.target, false, signal, report) : await this.driver.identity(entry.target, false, signal);
+    if (identity === entry.identity) return this.allowed(entry) ? entry : undefined;
     this.entries.delete(ref);
     return undefined;
   }
@@ -1540,7 +1544,7 @@ export class ComputerSession {
           output: { width: state.width, height: state.height, bytes: bytes.length, mimeType: image.mimeType, hash: createHash("sha256").update(bytes).digest("hex") }, input: "none" } }, images);
     } catch { return this.result("refused", "Window detail failed; pixels and diagnostics withheld. Observe again."); }
   }
-  private async capture(entry: WindowEntry, signal?: AbortSignal, query?: string, options: UiCaptureOptions = {}, quiet = false, deferPresentation = false, walkBudget = 5000): Promise<ComputerResult> {
+  private async capture(entry: WindowEntry, signal?: AbortSignal, query?: string, options: UiCaptureOptions = {}, quiet = false, deferPresentation = false, walkBudget = 5000, popupHints = false): Promise<ComputerResult> {
     validateUiCapture(options);
     // A native capture keeps the page's DOM snapshot: reading changes nothing, so both stay current until input.
     entry.windowState = undefined;
@@ -1585,7 +1589,12 @@ export class ComputerSession {
     const images = hasImage ? native.content.filter(block => block.type === "image") : [];
     if (hasImage && !images.length) throw new Error("Driver returned no grounding screenshot.");
     if (!this.allowed(entry)) return this.denied(entry.ref);
-    if (!await this.current(entry.ref, signal)) return this.result("refused", "Window changed during observation. Discover again.");
+    // A system dialog can be completely absent from the captured application and from list_windows.
+    // Piggyback a coarse hint on the mandatory lifetime check, never on Safe, remote or private flow captures.
+    let hint: PopupHint | undefined;
+    const report = popupHints && !quiet && !this.driver.sourceDomain && this.desktopWide() && !this.driver.inputStopped
+      ? (kind: PopupHint) => { hint = kind; } : undefined;
+    if (!await this.current(entry.ref, signal, report)) return this.result("refused", "Window changed during observation. Discover again.");
     if (!this.allowed(entry)) return this.denied(entry.ref);
     const id = randomUUID();
     entry.detail = hasImage ? this.overview(state, id, false, images) : undefined;
@@ -1625,7 +1634,7 @@ export class ComputerSession {
     const observed = entry.observation!;
     observed.source = source;
     const extra = { ...this.addressed(entry, state.virtual_desktop), observation_id: id,
-      source, granularity, captured: { image: hasImage, ui: hasUi } };
+      source, granularity, captured: { image: hasImage, ui: hasUi }, ...(hint && this.desktopWide() ? { popup_hint: hint } : {}) };
     if (!hasImage) {
       highlight = quiet || deferPresentation ? undefined : await notifyWindowObserver(this.observer, entry.target, entry.identity, state.window_bounds, signal, { kind: "inspect" });
       if (!this.allowed(entry) || signal?.aborted) return this.result("refused", "Observation revoked or cancelled; data withheld.");
@@ -1821,6 +1830,23 @@ export class ComputerSession {
       const result = await this.webFailure(entry, failure, true, signal, label, typedText);
       return { ...result, details: { ...result.details, ...evidence(result.details.status === "unknown" ? "unknown" : "refused") } };
     }
+  }
+
+  private readonly popups = new WindowsPopups();
+  private popupEpoch = 0;
+  cancelPopups(): void { this.popupEpoch++; this.popups.cancel(); }
+
+  /** Shell pickers belong to Windows, not to the launching app. Never infer Safe ownership or issue a general window ref. */
+  popup(request: PopupRequest, signal?: AbortSignal): Promise<PopupReceipt> {
+    const epoch = this.popupEpoch;
+    const allowed = () => epoch === this.popupEpoch && this.desktopWide() && !this.scope.lease && !this.scope.zone;
+    return this.queue<PopupReceipt>(async () => {
+      const input = request.action === "resolve";
+      if (input) this.nativeInputsInFlight++;
+      try {
+        return await this.popups.run(request, this.driver, allowed, this.claims, signal);
+      } finally { if (input) this.nativeInputsInFlight--; }
+    });
   }
 
   /** Only this session's claimed, launched Windows applications, even when desktop-wide mode is on. */
@@ -2427,7 +2453,7 @@ export class ComputerSession {
     } catch { /* An unheld window behaves as before claims existed. */ }
   }
   /** Read fresh window parts for an existing reference. Each mode retires this window's previous observation. */
-  observe(ref: string, signal?: AbortSignal, query?: string, zoom?: DetailRequest, ui?: UiRequest, options?: UiCaptureOptions, deferPresentation = false): Promise<ComputerResult> {
+  observe(ref: string, signal?: AbortSignal, query?: string, zoom?: DetailRequest, ui?: UiRequest, options?: UiCaptureOptions, deferPresentation = false, popupHints = false): Promise<ComputerResult> {
     return this.queue(async () => {
       if (signal?.aborted) return this.result("refused", "Cancelled before observation.");
       try {
@@ -2447,7 +2473,7 @@ export class ComputerSession {
         if (ui) return await this.refineUi(entry, ui, signal);
         if (zoom) return await this.windowDetail(entry, zoom, signal);
         const moved = await this.refreshZone(signal);
-        const captured = await this.capture(entry, signal, query, options, false, deferPresentation);
+        const captured = await this.capture(entry, signal, query, options, false, deferPresentation, undefined, popupHints);
         return moved ? withNote(captured, moved) : captured;
       } catch (error) { return this.failed(error, false); }
     });
@@ -2833,6 +2859,7 @@ export class ComputerSession {
 
   /** Close session-opened browsers (deleting their profiles), detach from attached ones and release the native runtime. Other windows/files are not closed or saved. */
   close(): Promise<ComputerResult> {
+    this.cancelPopups();
     return this.queue(async () => {
       const watches = [...this.watches.values()];
       this.watches.clear();

@@ -5,7 +5,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import { CallToolResultSchema } from "@modelcontextprotocol/sdk/types.js";
-import type { Content, Driver, DriverResult, WindowTarget } from "./session.ts";
+import type { Content, Driver, DriverResult, PopupHint, WindowTarget } from "./session.ts";
 
 import type { ComputerConfig } from "./config.ts";
 import { WindowIdentity, hostIdentityPeer, remoteIdentityPeer } from "./window-identity.ts";
@@ -238,9 +238,9 @@ export class McpDriver implements Driver {
   }
 
   /** Bind a native lifetime only where supported. Unsupported platforms never start a Windows peer. */
-  identity(target: WindowTarget, create: boolean, signal?: AbortSignal): Promise<string | undefined> {
+  identity(target: WindowTarget, create: boolean, signal?: AbortSignal, report?: (hint: PopupHint) => void): Promise<string | undefined> {
     signal?.throwIfAborted();
-    return this.windowIdentity?.identify(target, create, signal) ?? Promise.resolve(undefined);
+    return this.windowIdentity?.identify(target, create, signal, false, this.sourceDomain || create ? undefined : report) ?? Promise.resolve(undefined);
   }
 
   /** A guarded identity check never creates a marker or falls back to a PID-only test. */

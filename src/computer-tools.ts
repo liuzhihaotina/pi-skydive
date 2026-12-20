@@ -703,6 +703,28 @@ export function registerComputerTools(pi: ExtensionAPI, resources: ComputerResou
   const aimed = (args: Record<string, unknown>) => args.target !== undefined ? String(args.target) : args.x !== undefined ? `${args.x},${args.y}` : "";
   const inputAnnotations = { readOnlyHint: false, destructiveHint: true, openWorldHint: true };
   if (resources.fast) pi.registerTool({
+    ...common, name: "computer_popup", label: "Windows popup", annotations: inputAnnotations,
+    description: "Inspect a foreground Windows dialog missing from an app screenshot. Only for an intended local .docx: arm before one authorized file open, then resolve the ticket in this turn. Only WPS Office / Just once. No default changes or generic confirmations. Desktop-wide permission only.",
+    parameters: Type.Object({
+      action: StringEnum(["inspect", "arm", "resolve"] as const),
+      file: Type.Optional(Type.String({ maxLength: 259, description: "Arm only: exact absolute local Windows .docx path for final verification. This tool does not open it." })),
+      app: Type.Optional(Type.Literal("WPS Office", { description: "Arm only: the application explicitly intended for this file." })),
+      ticket: Type.Optional(Type.String({ maxLength: 36, description: "Resolve only: the one-use ticket returned by arm, valid for 30 seconds." })),
+    }, { additionalProperties: false }),
+    async execute(_id, params, signal, _update, ctx) {
+      try {
+        const receipt = await resources.popup(params, ctx.cwd, signal);
+        const failed = receipt.outcome === "refused" || receipt.outcome === "unknown";
+        return { content: [{ type: "text" as const, text: receipt.text }], details: receipt,
+          structuredContent: { ...receipt }, ...(failed ? { isError: true } : {}) };
+      } catch (error) {
+        const text = error instanceof ComputerRequestError ? error.message : "Invalid or unavailable popup request. Check the arguments and desktop permission.";
+        return { content: [{ type: "text" as const, text }], details: {}, isError: true,
+          structuredContent: { outcome: "refused", effect: "not-applied", text } };
+      }
+    },
+  });
+  if (resources.fast) pi.registerTool({
     ...common, name: "computer_flow", label: "Window flow", annotations: inputAnnotations,
     description: "Run a verified plan on a local session-opened Windows window or disposable page. Choose steps for controls, visual for guarded pixels (search_px to relocate), or observe for a read-only event monitor. Use run or start then wait by id. Low-risk actions only. Stop on incomplete results; never replay a prefix.",
     parameters: flowParameters,

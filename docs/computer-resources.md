@@ -88,6 +88,18 @@ A frame click is only for that action; keep using locators for nearby DOM contro
 - Playwright Extension — installed by the user; attaching waits up to 2 minutes for "Allow & select".
 - VS Code's integrated browser — through `/computer-setup vscode-bridge` and a full VS Code restart.
 
+### Windows system popups (fast trial, native Windows host only)
+
+An application image can look unchanged while the shell displays an untitled foreground dialog. A local desktop-wide window overview can flag a possible `open_with` or `dialog` on its existing post-capture identity check. The hint is advisory: it is neither a window reference nor evidence of which task caused it. `computer_popup` with `{"action":"inspect"}` independently checks the foreground without sending input. It does not dump other windows, switch focus or take a desktop screenshot. A Windows picker is not owned by the launching application. Safe mode, other desktops and remote drivers cannot use this tool.
+
+For a **known single local .docx open in WPS Office**, do the following in one agent turn. These are tool arguments, not shell commands:
+
+1. Before opening, use `{"action":"arm","app":"WPS Office","file":"D:\\lab\\example.docx"}` and keep its ticket. Arming neither launches nor edits anything. Only use this when the task actually authorizes that document. Stop on any intervening user action, other file open, or unrelated prompt.
+2. Perform the intended open **once** using the normal authorized operation. Do not re-open on uncertainty or to obtain a new ticket.
+3. Within 30 seconds call `{"action":"resolve","ticket":"<ticket from arm>"}`. No separate inspect is required. The ticket is spent even if the attempt fails. An existing picker cannot be armed after the fact. Only a new foreground system picker with matching header, a unique WPS Office item and an explicit Just once button is eligible. If needed it selects WPS, rechecks and invokes Just once. No generic accept, Always, keyboard, clipboard or pixel fallback.
+
+The Windows picker exposes the **extension, not the path**: time, process and file checks reduce ambiguity but cannot prove which of two simultaneous `.docx` requests caused it. Never use it for overlapping opens. `verified` requires the requested full document path in the foreground WPS window; `attempts:[]` means no picker input was needed. `unknown` means an action could have happened; inspect without replay. Re-read the document window before editing. This tool is not for security, login, save/discard, payment, permission, install or overwrite prompts.
+
 ### Bounded browser flows (fast trial only)
 
 `computer_flow` samples just the controls a plan names, without a model call, screenshot or full DOM snapshot between steps. It is for **authorized low-risk steps on one document** in a disposable local browser opened by this session. It does not attach to a personal browser, monitor the desktop continuously or cross a navigation. Do not use it for sign-in, messages, uploads, deletion, purchases or other sensitive operations.

@@ -33,7 +33,8 @@ export default async function computerUse(pi: ExtensionAPI): Promise<void> {
   registerVisualPreferences(pi, visuals);
   let canEnterSafe = () => true;
   const humanStop = new HumanStop();
-  const getMode = registerComputerMode(pi, async () => { visuals.clear(); }, () => canEnterSafe(), humanStop);
+  let session: ComputerSession | undefined;
+  const getMode = registerComputerMode(pi, async () => { visuals.clear(); session?.cancelPopups(); }, () => canEnterSafe(), humanStop);
   const preferences = new PreferencesController(images, visuals, getMode);
   let currentContext: ExtensionContext | undefined;
   const restorePreferences = async (ctx: ExtensionContext) => {
@@ -51,7 +52,6 @@ export default async function computerUse(pi: ExtensionAPI): Promise<void> {
   // The agent cursor names this session, or its project folder until the session has a name.
   const sessionLabel = () => pi.getSessionName()?.trim() || cwdLabel;
   registerSetupCommand(pi);
-  let session: ComputerSession | undefined;
   let loading: Promise<ComputerSession> | undefined;
   async function getSession(cwd: string): Promise<ComputerSession> {
     if (session) return session;
