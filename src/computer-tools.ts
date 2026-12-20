@@ -5,6 +5,7 @@ import { flowParameters } from "./window-flow.ts";
 import { draftParameters } from "./verified-draft.ts";
 import { outputParameters } from "./output-watch.ts";
 import { visionParameters } from "./visual-shape.ts";
+import { routeParameters } from "./window-route.ts";
 import { actionDeliveryModes, actionOutcomes, actionRoutes } from "./action-attempt.ts";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { ComputerRequestError, LOCAL_MACHINE, refKind, type ComputerResources, type InputPlan, type InputPoint } from "./computer-resources.ts";
@@ -705,6 +706,25 @@ export function registerComputerTools(pi: ExtensionAPI, resources: ComputerResou
   };
   const aimed = (args: Record<string, unknown>) => args.target !== undefined ? String(args.target) : args.x !== undefined ? `${args.x},${args.y}` : "";
   const inputAnnotations = { readOnlyHint: false, destructiveHint: true, openWorldHint: true };
+  if (resources.fast) pi.registerTool({
+    ...common, name:"computer_route", label:"Select verified route", annotations:inputAnnotations,
+    description:"Choose one local route before input: a disposable DOM page, a claimed session-opened UIA control, or a separately scoped painted surface. inspect: aggregate native capabilities only, including already claimed windows. locate: no input. draft: empty named textbox, no submit. click: one approved low-risk button with an exact postcondition. No retry or route changes after a dispatch.",
+    parameters:routeParameters,
+    async execute(_id,params,signal,_update,ctx) {
+      try {
+        const r=await resources.autoRoute(params,ctx.cwd,signal);
+        const ok=["observed","located","verified"].includes(r.outcome);
+        const text=`Route ${r.route}: ${r.outcome} in ${r.elapsed_ms} ms, ${r.action_attempts.length} dispatch records. `+
+          r.stages.map(s=>`${s.stage} ${s.ms}ms`).join(", ")+". "+
+          (r.capabilities?`Aggregate UIA only: ${JSON.stringify(r.capabilities)}. No input authority.`:
+            r.reason?`${r.reason}. Stop; inspect without replay.`:r.outcome==="located"?"Location only. Nothing sent.":"Check the application result independently.");
+        return {content:[{type:"text" as const,text}],details:r,structuredContent:JSON.parse(JSON.stringify({...r,text})) as JsonValue,...(!ok?{isError:true}:{})};
+      } catch {
+        const text="Route not admitted. Check permissions, ownership, label, allowed operation and required outcome. Do not work around a refusal.";
+        return {content:[{type:"text" as const,text}],details:{},isError:true,structuredContent:{outcome:"refused",effect:"not-applied",text}};
+      }
+    },
+  });
   if (resources.fast) pi.registerTool({
     ...common, name: "computer_draft", label: "Verified draft", annotations: inputAnnotations,
     description: "Use auto for exact text on a session-opened Windows Edit or disposable DOM input/textarea/contenteditable. Empty by default; before authorizes exact prior plain text. Focus native Win32 editors first. check only reads. Legacy fill replaces the whole UIA value; type uses a focused empty Win32 Edit. No submit, clipboard, credentials or automatic fallback.",

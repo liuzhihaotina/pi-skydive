@@ -25,6 +25,8 @@ import type { NativeFlow } from "./native-flow.ts";
 import { WindowsPopups, type PopupRequest, type PopupReceipt } from "./windows-popup.ts";
 import type { DraftRequest, DraftReceipt } from "./verified-draft.ts";
 import type { NativeWriter } from "./auto-draft.ts";
+import { ControlProbe, type Census, type Offer, type RouteRequest } from "./window-route.ts";
+import { shellDesktop } from "./shell-desktop.ts";
 import { isPageDraftRef, type PageDraft, type PageDraftResult } from "./web-draft.ts";
 import { outputUi, type OutputProbe, type OutputStart } from "./output-watch.ts";
 import { captureLayout, type PixelMatcher, type VisualFlow, type VisualStep } from "./visual-flow.ts";
@@ -126,6 +128,7 @@ export interface Driver {
   identity(target: WindowTarget, create: boolean, signal?: AbortSignal, report?: (hint: PopupHint) => void): Promise<string | undefined>;
   /** A guarded lifetime check for the one enabled, visible top-level window of a local app. */
   flowWindowReady?(target: WindowTarget, identity: string): Promise<boolean>;
+  leafWindowReady?(target: WindowTarget, identity: string): Promise<boolean>;
   activeProof?(target: WindowTarget, identity: string): Promise<string | undefined>;
   draftProof?(target: WindowTarget, identity: string, expected: string, bounds: ScreenRect, kind?: "plain" | "multiline" | "rich"): Promise<string | undefined>;
   /**
@@ -832,7 +835,7 @@ export class ComputerSession {
    * Open a new window of an installed app, or in YOLO an executable by its Windows path with command-line
    * arguments (for example an app with a script to run). The result binds exactly one genuinely new window.
    */
-  open(app: string | { path: string; args: string[]; debugging?: boolean }, signal?: AbortSignal): Promise<ComputerResult> {
+  open(app: string | { path: string; args: string[]; debugging?: boolean }, signal?: AbortSignal, fastInitial = false): Promise<ComputerResult> {
     return this.queue(async () => {
       if (signal?.aborted) return this.result("refused", "Cancelled before app opening.");
       if (this.driver.windowLifetime === false) return this.result("refused",
@@ -849,7 +852,7 @@ export class ComputerSession {
             const host = this.host;
             return await this.launchNew({ name }, async () => ({ pid: await host.startProcess(app.path, app.args, { WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: WEBVIEW2_DEBUGGING }) }), signal, () => dispatched = true);
           }
-          return await this.launchNew({ name }, () => this.state("launch_app", { path: app.path, additional_arguments: app.args }, signal), signal, () => dispatched = true);
+          return await this.launchNew({ name }, () => this.state("launch_app", { path: app.path, additional_arguments: app.args }, signal), signal, () => dispatched = true, fastInitial);
         }
         const state = await this.state("list_apps", {}, signal);
         if (!Array.isArray(state.apps)) throw new Error("Driver returned no app list.");
@@ -866,13 +869,13 @@ export class ComputerSession {
         }
         const selected = paths[0];
         const aumid = selected.launch_path!.match(/^shell:appsFolder\\(.+!.+)$/i)?.[1];
-        return await this.launchNew(selected, () => this.state("launch_app", aumid ? { aumid } : { launch_path: selected.launch_path }, signal), signal, () => dispatched = true);
+        return await this.launchNew(selected, () => this.state("launch_app", aumid ? { aumid } : { launch_path: selected.launch_path }, signal), signal, () => dispatched = true, fastInitial);
       } catch (error) { return this.failed(error, dispatched); }
     });
   }
 
   /** Launch with native arguments and bind the one new window of that process or app; called inside the queue. */
-  private launchNew(selected: { name: string }, start: () => Promise<Record<string, unknown>>, signal: AbortSignal | undefined, dispatch: () => void): Promise<ComputerResult> {
+  private launchNew(selected: { name: string }, start: () => Promise<Record<string, unknown>>, signal: AbortSignal | undefined, dispatch: () => void, fastInitial = false): Promise<ComputerResult> {
     // A new window takes the foreground, so a launch waits for this session's input turn on a shared desktop.
     return this.leased(signal, async () => {
       const before = new Set<string>();
@@ -925,9 +928,15 @@ export class ComputerSession {
         this.launched.add(pid as number);
       // A window this agent opened is its own: other agents' input into it is refused.
       await this.claimOpened(entry, signal);
-      const observed = await this.capture(entry, signal);
+      // A native empty drawing surface can otherwise spend the entire UI walk budget
+      // returning no controls. Only positive, independent proof changes the first view.
+      const deadline = AbortSignal.timeout(1500);
+      const bare = fastInitial && process.platform === "win32" && this.canFlowNative(entry.ref,true) &&
+        await this.proveLeaf(entry.ref,this.getMode(),signal ? AbortSignal.any([signal,deadline]) : deadline).catch(()=>false);
+      const observed = await this.capture(entry, signal, undefined, bare ? {granularity:"image"} : {});
       return this.result(observed.details.status, observed.details.status === "observed"
-        ? "New application window opened. First observation is ready for one action."
+        ? bare ? "New application window opened. No child controls at discovery; first view is image-only. Read again before visual input."
+          : "New application window opened. First observation is ready for one action."
         : "A new window appeared but its first observation failed. Discover before deciding.",
         observed.details.state, { ...observed.details, opened: true }, observed.content.filter(block => block.type === "image"));
     });
@@ -1863,6 +1872,60 @@ export class ComputerSession {
       !!this.driver.windowClaims && this.claims.has(entry.target.window_id) && (visual || !!this.driver.semanticActions) && !!this.driver.flowWindowReady;
   }
 
+  private readonly controlProbe = new ControlProbe();
+  /** Aggregate-only inventory, including claimed pre-existing windows under desktop-wide access.
+   * This operation creates no capture, holds no text and issues no input authority. */
+  inspectControls(ref: string, label: string | undefined, mode: ComputerMode, signal: AbortSignal): Promise<Census> {
+    return this.queue<Census>(async () => {
+      const entry = this.entries.get(ref);
+      const live = () => mode === this.getMode() && !signal.aborted && this.canReadReceipt(ref) && this.entries.get(ref) === entry;
+      if (!entry || !live() || !this.driver.windowManagement || await this.current(ref) !== entry || !live())
+        throw Error("No claimed local window");
+      const check = async () => {
+        const result = await this.driver.call("get_window_control_state",{...entry.target},signal);
+        const meta = result.structuredContent, state = meta?.state as Record<string,unknown> | undefined;
+        const desk = shellDesktop(state?.virtual_desktop);
+        if (!live() || result.isError || !meta || !validWindowControlState(meta,entry.target) || state?.minimized !== false ||
+            state.visible !== true || desk.status !== "sampled" || !desk.on_current_desktop) throw Error("Not a visible window");
+      };
+      await check();
+      const counts = await this.controlProbe.census(entry.target,label,signal);
+      if (!live() || await this.current(ref) !== entry || !live()) throw Error("Window changed during inventory");
+      await check(); return counts;
+    });
+  }
+
+  /** Use a cheap HWND prefilter first. A true result requires an inert raw UIA root too. */
+  routeLeaf(ref:string,mode:ComputerMode,signal:AbortSignal):Promise<boolean>{
+    return this.queue<boolean>(()=>this.proveLeaf(ref,mode,signal));
+  }
+  private async proveLeaf(ref:string,mode:ComputerMode,signal:AbortSignal):Promise<boolean>{
+    const entry=this.entries.get(ref);
+    const live=()=>!signal.aborted && this.getMode()===mode && entry===this.entries.get(ref) && this.canFlowNative(ref,true);
+    if(!entry||!live())throw Error("No current target");
+    if(!this.driver.leafWindowReady || !await this.driver.leafWindowReady(entry.target,entry.identity))return false;
+    if(!live())throw Error("Stopped before surface check");
+    const leaf=await this.controlProbe.leaf(entry.target,signal);
+    if(!live()||!await this.driver.leafWindowReady(entry.target,entry.identity)||!live())throw Error("Changed while checking surface");
+    return leaf;
+  }
+
+  /** A separate Playwright query confirms uniqueness and the exact observed ref. It never sends input. */
+  routePage(ref:string, observation:string, label:string, draft:boolean, mode:ComputerMode, signal:AbortSignal, expect?:RouteRequest["expect"]):Promise<Offer> {
+    return this.queue<Offer>(async()=>{
+      const entry=this.entries.get(ref), revision=entry?.dom?.page.flowRevision;
+      const allowed=()=>!!entry && this.getMode()===mode && !signal.aborted && this.canReadPageFrame(ref) &&
+        entry.dom?.id===observation && entry.dom.page.flowRevision===revision;
+      if(!entry?.web||!revision||!allowed()||await this.current(ref)!==entry||!allowed())throw Error("Stale or unavailable page");
+      const offer=await entry.web.request<Offer>("routeProbe",{revision,label,role:draft?"textbox":"button",expect},signal,2500);
+      if(!allowed() || await this.current(ref)!==entry || !allowed()) throw Error("Page permission changed");
+      if(offer.kind==="control" && (!isPageDraftRef(offer.ref)||!entry.dom!.page.snapshot.includes(`[ref=${offer.ref}]`)))
+        return {kind:"blocked",reason:"target-replaced"};
+      if(offer.kind!=="control"&&offer.kind!=="painted"&&offer.kind!=="blocked")throw Error("Invalid page receipt");
+      return offer;
+    });
+  }
+
   /** An existing user window can supply read-only evidence under desktop-wide permission, not draft writes. */
   canReadReceipt(ref: string): boolean {
     const e = this.entries.get(ref);
@@ -1993,7 +2056,7 @@ export class ComputerSession {
 
   /** One queue slot per sample and guarded dispatch. Private captures never authorize later calls. */
   nativeFlowTick(ref: string, first: string | undefined, mode: ComputerMode, signal: AbortSignal,
-    task: { ui: NativeFlow; tick: FlowTick } | { visual: VisualFlow; tick: FlowTick<VisualStep> }): Promise<FlowReply> {
+    task: { ui: NativeFlow; tick: FlowTick } | { visual: VisualFlow; tick: FlowTick<VisualStep>; routed?:boolean }): Promise<FlowReply> {
     const deadline = performance.now() + task.tick.budget;
     const visual = "visual" in task;
     // A relocated click must also be recent when its final action mark completes.
@@ -2025,7 +2088,10 @@ export class ComputerSession {
         if (active && (next.action.action !== "click" || !task.tick.locked || !task.tick.step.when?.within ||
             next.action.delivery_mode !== "foreground" || !entry.observation?.captureId || !await confirm()))
           return { state:"stop", reason:"Active click no longer authorized." };
-        const result = await this.actionWork(next.action, signal, admitted, active ? confirm : undefined)();
+        const finalCheck = visual && task.routed ? async () => admitted() &&
+          await this.proveLeaf(ref,mode,AbortSignal.any([signal,AbortSignal.timeout(Math.max(1,Math.floor(freshUntil-performance.now())))]))
+            .catch(()=>false) && admitted() && (!active || await confirm()) : active ? confirm : undefined;
+        const result = await this.actionWork(next.action, signal, admitted, finalCheck)();
         const attempt = result.details.action_attempts?.[0];
         if (result.details.status === "refused") return { state: "stop", attempt, reason: "Native driver refused the requested operation." };
         if (result.details.status !== "delivered" || !allowed() || (active && (attempt?.observed_route !== "native_input" ||
@@ -2043,7 +2109,7 @@ export class ComputerSession {
   /** Pure visual page decisions use the pixels displayed by page-image, never the DOM snapshot. The
    * worker validates the original frame chain and remaps only a fresh frame immediately before input. */
   visualPageTick(ref: string, mode: ComputerMode, signal: AbortSignal,
-    task: {matcher:PixelMatcher; tick:FlowTick<VisualStep>} | {observer:RegionObserver; tick:FlowTick<{}>}): Promise<FlowReply> {
+    task: {matcher:PixelMatcher; tick:FlowTick<VisualStep>; routed?:boolean} | {observer:RegionObserver; tick:FlowTick<{}>}): Promise<FlowReply> {
     const tick = task.tick, deadline = performance.now() + tick.budget;
     return this.queue<FlowReply>(async () => {
       const remaining = () => Math.max(1, Math.floor(deadline - performance.now()));
@@ -2067,7 +2133,7 @@ export class ComputerSession {
       await this.activity(entry, { kind:"action" }, signal, undefined, undefined, "click");
       if (!allowed() || await this.current(ref) !== entry || !allowed()) return { state:"stop", reason:"Window changed before click." };
       const reply = await entry.web.request<FlowReply>("visualFrame", { origin, frameId:shot.frame.id, point:decision.point,
-        ...(tick.locked ? { relocated:true } : {}) }, signal, remaining());
+        ...(tick.locked ? { relocated:true } : {}), ...(task.routed ? {routed:true} : {}) }, signal, remaining());
       return allowed() ? reply : { state:"unknown", reason:"The page click may have landed." };
     });
   }
@@ -2988,6 +3054,7 @@ export class ComputerSession {
 
   /** Close session-opened browsers (deleting their profiles), detach from attached ones and release the native runtime. Other windows/files are not closed or saved. */
   close(): Promise<ComputerResult> {
+    this.controlProbe.close();
     this.cancelPopups();
     return this.queue(async () => {
       const watches = [...this.watches.values()];

@@ -36,7 +36,11 @@ export const flowParameters = Type.Object({
 }, { additionalProperties: false });
 export type FlowRequest = Static<typeof flowParameters>;
 interface Scheduled { action?: WebAction; active?: true;
-  /** An adjacent native snapshot already passed readiness. Dispatch always samples again. */
+  /** Internal only: a routed button must still be the exact concrete element seen at preflight. */
+  routeRef?: string;
+  /** The router sampled the exact target and unsatisfied result in this operation. */
+  routed?: true;
+  /** An adjacent snapshot already passed readiness. Dispatch always samples again. */
   readyHint?: boolean }
 interface Step extends Scheduled { before: UiCondition[]; expect: UiCondition }
 export interface FlowPlan<S = Step> { steps: S[]; timeout: number; interval: number; stable: number }
@@ -179,7 +183,11 @@ export class WindowFlows {
       for (const step of plan.steps) {
         const prepared = r.backend === "native" && plan.stable === 1 && step.readyHint;
         r.phase = !step.action ? "verify" : prepared ? "send" : "ready";
-        let matches = 0, locked: Location | undefined;
+        // Count the router's independent preflight as the first readiness sample, never an
+        // effect sample. Still take a fresh readiness sample and the final dispatch guard.
+        let matches = step.routed && step.readyHint && r.phase==="ready" && plan.stable===2 &&
+          (r.backend==="native"||r.backend==="browser") ? 1 : 0;
+        let locked: Location | undefined;
         while (!expired()) {
           const sending = r.phase === "send";
           const frame = r.backend === "page-visual" ? revision : undefined;

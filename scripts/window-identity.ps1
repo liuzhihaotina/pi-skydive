@@ -90,6 +90,7 @@ public static class PiWindowIdentity {
     [DllImport("user32.dll")] private static extern bool IsWindowEnabled(IntPtr h);
     [DllImport("user32.dll")] private static extern bool IsIconic(IntPtr h);
     [DllImport("user32.dll")] private static extern IntPtr GetWindow(IntPtr h, uint command);
+    public static bool Leaf(IntPtr hwnd) { return GetWindow(hwnd,5 /* GW_CHILD */)==IntPtr.Zero; }
     public static bool FlowReady(IntPtr hwnd, uint owner) {
         if (!IsWindowVisible(hwnd) || IsIconic(hwnd) || !IsWindowEnabled(hwnd)) return false;
         IntPtr popup = GetWindow(hwnd, 6 /* GW_ENABLEDPOPUP */);
@@ -138,6 +139,7 @@ try {
             }
             if ($request.flow -eq $true) {
                 $reply.flow_ready = $null -ne $identity -and [PiWindowIdentity]::FlowReady($hwnd, $owner) -and ([PiWindowIdentity]::GetProp($hwnd, $key).ToInt64() -eq $value)
+                if ($request.leaf -eq $true) { $reply.flow_ready = $reply.flow_ready -and [PiWindowIdentity]::Leaf($hwnd) }
                 if ($reply.flow_ready -and $request.active -eq $true -and !$request.create) {
                     $reply.active = [PiWindowIdentity]::ActiveProof($hwnd, $owner)
                     $reply.flow_ready = [PiWindowIdentity]::GetProp($hwnd, $key).ToInt64() -eq $value

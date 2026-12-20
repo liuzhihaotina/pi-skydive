@@ -11,10 +11,12 @@ import { ComputerSession } from "../../src/session.ts";
 import { McpDriver } from "../../src/driver.ts";
 import { findBundledRuntime } from "../../src/native-runtime.ts";
 import { HumanStop } from "../../src/human-stop.ts";
+import { nativeIntent } from "../fixtures/route-intent.ts";
 
 // No personal windows or real app data. Only fixture registration/launch is supplied by the harness.
 // Lifetime checks, claims, UIA walks, semantic actions and verification go through the shipped Windows driver.
-const enabled = process.platform === "win32" && process.env.LIVE_MACHINE === "local" && process.env.LIVE_NATIVE_FLOW === "1";
+const routed=process.env.LIVE_ROUTE==="1";
+const enabled = process.platform === "win32" && process.env.LIVE_MACHINE === "local" && (routed || process.env.LIVE_NATIVE_FLOW === "1");
 const field = { role: "textbox", name: "Query" };
 const result = { test_id: "Result" };
 const steps = (term: string) => [
@@ -32,7 +34,7 @@ test.skipIf(!enabled)("local SAFE native flow: verified actions, interruption an
     await promisify(execFile)(join(process.env.SystemRoot!, "Microsoft.NET", "Framework64", "v4.0.30319", "csc.exe"),
       ["/nologo", "/target:winexe", `/out:${exe}`, resolve("test/fixtures/FlowWindow.cs")], { windowsHide: true });
     const probe = process.env.LIVE_FLOW_PROFILE === "1";
-    for (const scenario of probe ? ["ok"] : ["ok", "dialog", "duplicate", "resize", "rename", "slow", "cancel", "password"]) {
+    for (const scenario of routed ? ["route"] : probe ? ["ok"] : ["ok", "dialog", "duplicate", "resize", "rename", "slow", "cancel", "password"]) {
       const title = `Flow test ${Date.now()}`, human = new HumanStop();
       const driver = new McpDriver({ command: bundled.command, bundled, runtime: "windows-desktop", escapeStop: true }, undefined, undefined, human, () => "Native flow test");
       const s = new ComputerSession(driver, mode);
@@ -64,7 +66,8 @@ test.skipIf(!enabled)("local SAFE native flow: verified actions, interruption an
           const windows = (raw.structuredContent?.windows as { pid: number }[]).filter(w => w.pid === child!.pid);
           return { content: [], structuredContent: { windows } };
         }
-        expect(["claim_window", "release_window", "get_window_state", "semantic_action"]).toContain(name);
+        expect(["claim_window", "release_window", "get_window_state", "semantic_action",...(routed?["get_window_control_state","manage_window"]:[])]).toContain(name);
+        if(name==="manage_window"){expect(claimed&&!human.stopped).toBe(true);expect(args.operation).toBe("focus");}
         expect(args.window_id).toBe(hwnd);
         if (name !== "release_window") expect(args.pid).toBe(child?.pid);
         if (name === "semantic_action") {
@@ -80,10 +83,31 @@ test.skipIf(!enabled)("local SAFE native flow: verified actions, interruption an
       };
       try {
         await s.beginDesktopActivity("Check a disposable local Windows form via UI Automation");
+        const openedAt=performance.now();
         const opened = await r.perform(address("computer:machine/local"), cwd, JSON.stringify({ action: "open", app: title }));
+        if(routed)console.log("ROUTE-OPEN",JSON.stringify({kind:"uia",elapsed_ms:+(performance.now()-openedAt).toFixed(1)}));
         expect(opened.details).toMatchObject({ status: "observed", mode: "safe", target: { pid: child!.pid, window_id: hwnd } });
         expect(claimed).toBe(true);
         const win = address(`computer:window/${opened.details.window_ref}`);
+        if(routed){
+          const st=await r.read(win,cwd,["state"]);
+          if(!(st?.details.state?.state as {foreground_at_target?:boolean})?.foreground_at_target)
+            expect((await r.manageWindow(win,cwd,{action:"focus"})).details.status).toBe("delivered");
+          const inspection=await r.autoRoute({window:win.source,action:"inspect",label:"Search"},cwd);
+          console.log("ROUTE-META",JSON.stringify(inspection));expect(inspection.capabilities?.matches).toBe(1);
+          const first=await r.autoRoute({window:win.source,action:"draft",label:"Query",text:"测试  ab 13"},cwd);
+          console.log("ROUTE-DRAFT",JSON.stringify(first));expect(first.outcome).toBe("verified");expect(first.route).toBe("uia");
+          expect(sent).toEqual(["set_value"]);expect(events).toEqual(["input"]);
+          for(let i=0;i<(process.env.LIVE_ROUTE_QUICK==="1"?1:6);i++){
+            events.length=sent.length=walks=screenshots=0;
+            const began=performance.now(),receipt=await r.autoRoute(nativeIntent(win.source,i),cwd);
+            const ms=+(performance.now()-began).toFixed(1);
+            console.log("ROUTE-WIN",JSON.stringify({i,ms,receipt,screenshots,walks,sent,events}));
+            expect(receipt.outcome).toBe("verified");expect(receipt.route).toBe("uia");expect(screenshots).toBe(0);
+            expect(sent).toEqual(["invoke"]);expect(events).toEqual(["submit","ready"]);
+          }
+          continue;
+        }
         for (let i = 0; i < (scenario === "ok" ? (probe ? 2 : 7) : 1); i++) {
           const term = `demo ${i}`;
           const initial = (await r.read(win, cwd, ["ui"]))!;

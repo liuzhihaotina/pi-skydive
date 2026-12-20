@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { routeRequest, runRoute, type RouteReceipt } from "./window-route.ts";
 import { parseComputerAddress, computerSource, displaySource, viewportSource, ADDRESS_KINDS, NAME, type ComputerAddress } from "./computer-address.ts";
 import { clipViewport, pngSize, viewportImage, viewportImageSize, viewportPoint, viewportRect, windowPoint, VIEWPORT_CAP, type Viewport } from "./viewport.ts";
 import { FULL_RESOLUTION } from "./cua-image-settings.ts";
@@ -390,6 +392,8 @@ export class ComputerResources {
   private readonly sandboxWork = new Map<string, { summary: string; startedAt: number }>();
 
   private readonly flows = new WindowFlows();
+  private readonly routes = new Map<string, AbortController>();
+  private readonly routeOwner = new AsyncLocalStorage<AbortController>();
   private readonly drafts = new Map<string, AbortController>();
   private readonly outputs = new OutputWatches();
   private readonly pins = new SemanticPins();
@@ -408,6 +412,7 @@ export class ComputerResources {
     this.local?.cancelPopups();
     this.recognizing?.abort(); this.pins.clear(); this.ink.close();
     for (const draft of this.drafts.values()) draft.abort();
+    for (const job of this.routes.values()) job.abort();
     return Promise.all([this.flows.cancelAll(clear), this.outputs.cancelAll(clear)]).then(() => {});
   }
 
@@ -593,7 +598,9 @@ export class ComputerResources {
   /** The owner of a window, or of one machine's display. */
   private async route(cwd: string, target: ObservationTarget, signal?: AbortSignal): Promise<Owner> {
     if (target.window_ref !== undefined) {
-      if (this.flows.busy(target.window_ref) || this.drafts.has(target.window_ref)) throw new ComputerRequestError("This window is running a window flow. Wait or cancel it before using the window.");
+      const reservation = this.routes.get(target.window_ref);
+      if ((reservation && this.routeOwner.getStore()!==reservation) || this.flows.busy(target.window_ref) || this.drafts.has(target.window_ref))
+        throw new ComputerRequestError("This window is running a window flow. Wait or cancel it before using the window.");
       return this.owner(cwd, session => session.hasWindow(target.window_ref), "Unknown or closed window reference. Search computer:machine/<name>/windows again.");
     }
     // That machine's session refuses a display reference it did not list, after its own mode check, without native work.
@@ -1395,8 +1402,44 @@ export class ComputerResources {
     return { ...result, elapsed_ms:Math.round(performance.now()-started) };
   }
 
+  /** Reserve a local window from initial discovery through verification. Nested calls use the
+   * same public read/draft/flow admission paths. A second caller cannot consume their observations. */
+  async autoRoute(raw: unknown, cwd: string, signal?: AbortSignal): Promise<RouteReceipt> {
+    if (!this.fast) throw new ComputerRequestError("Automatic routing needs the fast trial.");
+    const p=routeRequest(raw), address=this.address(p.window), mode=this.getMode(), epoch=this.flowEpoch;
+    if (address.kind!=="window" || this.remoteWindow(address.ref)) throw new ComputerRequestError("A local window is required.");
+    const ref=address.ref, inspection=p.action==="inspect";
+    if (!inspection) this.checkFresh(ref);
+    const {session}=await this.routeAddress(cwd,address,signal);
+    const browser=session.isBrowserWindow(ref);
+    const allowed=()=>session===this.local && mode===this.getMode() && epoch===this.flowEpoch &&
+      (inspection ? session.canReadReceipt(ref) : browser ? session.canReadPageFrame(ref) : session.canFlowNative(ref));
+    if (!allowed() || signal?.aborted || this.routes.has(ref) || this.flows.busy(ref) || this.drafts.has(ref))
+      throw new ComputerRequestError("Not an eligible claimed local window, or another operation is active.");
+    const job=new AbortController();this.routes.set(ref,job);
+    const cancel=AbortSignal.any([job.signal,AbortSignal.timeout(p.timeout_ms??8000),...(signal?[signal]:[])]);
+    try {
+      return await this.routeOwner.run(job,()=>runRoute(p,{
+        browser, allowed,
+        inspect:()=>session.inspectControls(ref,p.label,mode,cancel),
+        bare:()=>session.routeLeaf(ref,mode,cancel),
+        read:kind=>this.read(address,cwd,kind==="ui"?["ui",'capture:{"max_elements":200,"max_depth":15}']:[kind],cancel),
+        page:(id,label,draft)=>session.routePage(ref,id,label,draft,mode,cancel,p.expect),
+        vision:observation=>this.vision({observation,within:p.visual!.within,find:{text:p.label!}},cwd,cancel),
+        draft:command=>this.draft(command,cwd,cancel),
+        flow:(command,guardRef)=>this.boundFlow(command,cwd,cancel,guardRef,true),
+      },cancel));
+    } finally {
+      if (!inspection) this.retireWindow(ref);
+      this.routes.delete(ref);
+    }
+  }
+
   /** Only a current local observation authorizes its own kind of flow. No backend fallback. */
-  async flow(raw: unknown, cwd: string, signal?: AbortSignal): Promise<FlowReceipt> {
+  flow(raw: unknown, cwd: string, signal?: AbortSignal): Promise<FlowReceipt> {
+    return this.boundFlow(raw,cwd,signal);
+  }
+  private async boundFlow(raw: unknown, cwd: string, signal?: AbortSignal, guardRef?:string, routed=false): Promise<FlowReceipt> {
     if (!this.fast) throw new ComputerRequestError("Window flows need the fast trial.");
     const request = flowRequest(raw);
     if ("id" in request) return this.flows.control(request.id, request.action, signal, request.after);
@@ -1422,7 +1465,7 @@ export class ComputerResources {
         const matcher = await PixelMatcher.prepare(kept.png, kept.frame, request.visual, pin);
         matcher.remember(origin);
         check(); this.checkFresh(window);
-        id = this.flows.start(window, origin, request.pixelPlan, (tick, stop) => session.visualPageTick(window, mode, stop, { matcher, tick }), signal, "page-visual");
+        id = this.flows.start(window, origin, request.pixelPlan, (tick, stop) => session.visualPageTick(window, mode, stop, { matcher, tick, routed }), signal, "page-visual");
         if (movesTarget(request.visual)) this.needsRead.add(window);
       }
       this.retireWindow(window);
@@ -1462,12 +1505,18 @@ export class ComputerResources {
       if (epoch !== this.flowEpoch || mode !== this.getMode() || !this.grantsAuthority(address) || !session.canFlowNative(window, true))
         throw new ComputerRequestError("Visual observation or permission expired. Read again.");
       id = this.flows.start(window, address.ref, request.pixelPlan, (tick, stop) =>
-        session.nativeFlowTick(window, consume(), mode, stop, { visual, tick }), signal, "visual");
+        session.nativeFlowTick(window, consume(), mode, stop, { visual, tick, routed }), signal, "visual");
       if (movesTarget(request.visual)) this.needsRead.add(window);
     } else {
       const revision = browser ? snapshot.result.details.dom?.flowRevision : address.ref;
       if (!revision) throw new ComputerRequestError("Read the current page of a local disposable browser first.");
       if (!browser && !session.canFlowNative(window)) throw new ComputerRequestError("Native flows require a session-opened, claimed Windows application with UI Automation.");
+      if (routed) {
+        const step=request.plan.steps[0];
+        if ((browser && !guardRef) || request.plan.steps.length!==1 || step.action?.action!=="click") throw new ComputerRequestError("Bad route binding.");
+        step.routed=true;
+        if(browser){step.routeRef=guardRef;step.readyHint=true;}
+      }
       const ui = browser ? undefined : new NativeFlow(snapshot.result, session.windowTarget(window)!, request.plan);
       id = this.flows.start(window, revision, request.plan, (tick, stop) => {
         if (mode !== this.getMode()) return Promise.resolve({ state: "stop", reason: "Computer mode changed." });
@@ -1791,14 +1840,15 @@ export class ComputerResources {
       }
       if (command.action !== "open")
         throw new ComputerRequestError(`A machine address accepts open, open_browser, open_sandbox, open_session, webview2_debugging or ${FILE_ACTIONS.join(", ")}.`);
-      const result = await session.open(openTarget(command, "on that machine"), signal);
+      const result = await session.open(openTarget(command, "on that machine"), signal, this.fast && session===this.local);
       return result.details.window_ref ? this.remember({ window_ref: result.details.window_ref }, result) : result;
     }
     if (address.kind === "app") {
       only(commandObject(value), ["action"]);
       const app = this.apps.get(address.ref);
       if (!app) throw new ComputerRequestError("App reference expired. Search computer:machine/<name>/apps again.");
-      const result = await (await this.machineSession(cwd, app.machine, signal)).open(app.id, signal);
+      const session = await this.machineSession(cwd, app.machine, signal);
+      const result = await session.open(app.id, signal, this.fast && session===this.local);
       return result.details.window_ref ? this.remember({ window_ref: result.details.window_ref }, result) : result;
     }
     if (address.kind === "display") {

@@ -11,9 +11,11 @@ import { ComputerSession } from "../../src/session.ts";
 import { McpDriver } from "../../src/driver.ts";
 import { findBundledRuntime } from "../../src/native-runtime.ts";
 import { HumanStop } from "../../src/human-stop.ts";
+import { nativeIntent } from "../fixtures/route-intent.ts";
 
 const semantic=process.env.LIVE_SEMANTIC==="1";
-const enabled=process.platform==="win32" && process.env.LIVE_MACHINE==="local" && (process.env.LIVE_SHAPE==="1" || semantic);
+const routed=process.env.LIVE_ROUTE==="1";
+const enabled=process.platform==="win32" && process.env.LIVE_MACHINE==="local" && (process.env.LIVE_SHAPE==="1" || semantic || routed);
 const within={x:12,y:80,width:736,height:220}, anchor={x:22,y:22,width:46,height:28};
 const expectLamp={x:630,y:326,width:60,height:24,match:"#32CD32"};
 const now=()=>Math.round(performance.now()*10)/10;
@@ -58,6 +60,9 @@ test.skipIf(!enabled)("SAFE WinForms: discover a drawn control, track rescaling 
     if(tracking&&name==="get_window_state"){shots++;if(args.include_accessibility_tree!==false)walks++;}
     const res=await raw(name,args,signal);
     if(name==="get_window_state"){
+      if(routed && args.include_accessibility_tree!==false){
+        const v=res.structuredContent;console.log("lab tree",JSON.stringify({complete:v?.elements_complete,error:res.isError,count:v?.element_count,reason:v?.truncation_reason}));
+      }
       latest=res.structuredContent?.capture_id;
       if(tracking && delayed && shots>1)await sleep(310); // exceed the final 250 ms freshness budget
     }
@@ -69,7 +74,9 @@ test.skipIf(!enabled)("SAFE WinForms: discover a drawn control, track rescaling 
     await promisify(execFile)(join(process.env.SystemRoot!,"Microsoft.NET","Framework64","v4.0.30319","csc.exe"),
       ["/nologo","/target:winexe",`/out:${exe}`,resolve("test/fixtures/ShapeWindow.cs")],{windowsHide:true});
     await s.beginDesktopActivity("Check a moving plus on a disposable test form");
+    const openAt=now();
     const open=await r.perform(at("computer:machine/local"),cwd,JSON.stringify({action:"open",app:title}));
+    if(routed)console.log("ROUTE-OPEN",JSON.stringify({kind:"painted",elapsed_ms:+(now()-openAt).toFixed(1)}));
     expect(open.details).toMatchObject({mode:"safe",status:"observed",target:{pid:child!.pid,window_id:hwnd}});expect(claimed).toBe(true);
     const win=at("computer:window/"+open.details.window_ref);
     const state=(await r.read(win,cwd,["state"]))!;
@@ -80,7 +87,7 @@ test.skipIf(!enabled)("SAFE WinForms: discover a drawn control, track rescaling 
     const words=quick?["word-lens","word-cancel","word-duplicate-text","word-change"]:
       ["word-lens","word-cancel","word-lens","word-lens-en","word-cancel-en","word-lens","word-cancel","word-cancel-en","word-lens-en",
         "word-duplicate-text","word-duplicate-icon","word-duplicate-anchor","word-ring","word-other","word-change","word-cover","word-reference"];
-    const cases=semantic?words:quick?["large","duplicate","covered"]:
+    const cases=routed?Array<string>(process.env.LIVE_ROUTE_QUICK==="1"?1:6).fill("route"):semantic?words:quick?["large","duplicate","covered"]:
       ["normal","small","large","normal","large","small","normal","duplicate","covered","missing","anchor","late","noop","popup"];
     for(const [i,kind] of cases.entries()){
       expect(human.stopped).toBe(false);
@@ -88,6 +95,15 @@ test.skipIf(!enabled)("SAFE WinForms: discover a drawn control, track rescaling 
       events.length=shots=walks=clicks=0;child!.stdin!.write(`${kind} ${i}\n`);
       for(let j=0;j<90&&!events.some(e=>e.name==="armed");j++)await sleep(10);
       expect(events[0]?.name).toBe("armed");await sleep(85);
+      if(routed){
+        const beforeRead=now();
+        if(i)await r.read(win,cwd,["image"]); // independent fresh grounding after the previous visual flow
+        tracking=true;const began=now();const receipt=await r.autoRoute(nativeIntent(win.source,i),cwd);
+        const ms=+(now()-began).toFixed(1);tracking=false;await sleep(65);
+        console.log("ROUTE-PAINT",JSON.stringify({i,ms,inclRead:+(ms+began-beforeRead).toFixed(1),receipt,shots,walks,clicks,events}));
+        expect(receipt.outcome).toBe("verified");expect(receipt.route).toBe("vision");expect(clicks).toBe(1);
+        expect(events.map(e=>e.name)).toEqual(["armed","hit"]);expect(walks).toBe(0);expect(blocked).toBe(false);continue;
+      }
       tracking=true;const begin=now();const view=(await r.read(win,cwd,["image",'capture:{"maxLongEdge":960,"scale":1}']))!;
       expect(view.details.captured).toEqual({image:true,ui:false});
       const observation=r.shorten("computer:observation/"+view.details.observation_id);

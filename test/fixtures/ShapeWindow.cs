@@ -113,7 +113,11 @@ class ShapeWindow : Form {
         g.FillRectangle(Brushes.White,18,16,56,40);
         g.FillRectangle(arrived&&kind=="anchor"?Brushes.Orange:Brushes.Black,18,16,28,40);
         g.FillRectangle(Brushes.SlateGray,12,70,735,1);
-        if(kind.StartsWith("word-")) {
+        if (kind=="route") {
+            g.DrawString("V13  /  Painted search",Font,Brushes.White,96,22);
+            target=new Rectangle(224+(trial*29)%90,134,158,56);
+            Card(g,target,"Search",trial%2==1);
+        } else if(kind.StartsWith("word-")) {
             g.DrawString("V12  /  LOCAL OCR     |     "+kind,Font,Brushes.White,96,22);Words(g);
         } else {
             g.DrawString("V11  /  PIXEL LAB     +    Find the moving plus",Font,Brushes.White,96,22);
@@ -126,7 +130,7 @@ class ShapeWindow : Form {
         g.FillRectangle(Brushes.Orange,20+(int)(timer.ElapsedMilliseconds/5%370),328,28,7);
     }
     protected override void OnMouseDown(MouseEventArgs e) {
-        bool hit=(arrived||kind.StartsWith("word-")) && target.Contains(e.Location) && e.Button==MouseButtons.Left && ++presses==1;
+        bool hit=(arrived||kind.StartsWith("word-")||kind=="route") && target.Contains(e.Location) && e.Button==MouseButtons.Left && ++presses==1;
         Note(hit?"hit":"wrong");
         if(hit && kind!="noop")success=true;
         Refresh();

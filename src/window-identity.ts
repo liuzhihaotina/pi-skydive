@@ -94,7 +94,7 @@ export class WindowIdentity {
   /** Create a private lifetime marker on discovery, or check one without recreating it. Calls must be serialized. */
   async identify(target: WindowTarget, create: boolean, signal?: AbortSignal, flow = false, report?: (hint: PopupHint) => void,
     draft?: { expected: string; bounds: import("./highlight-geometry.ts").ScreenRect; kind?: "plain" | "multiline" | "rich"; accept(proof: string): void }
-      | { active: true; accept(proof: string): void }): Promise<string | undefined> {
+      | { active: true; accept(proof: string): void }, leaf = false): Promise<string | undefined> {
     if (signal?.aborted) throw new Error("Cancelled before window identity check.");
     await this.start();
     if (signal?.aborted) throw new Error("Cancelled before window identity check.");
@@ -111,7 +111,7 @@ export class WindowIdentity {
         const timer = setTimeout(() => finish(new Error("Window identity check timed out.")), 15_000);
         this.pending = { flow, report, proof: draft?.accept, active: !!draft && "active" in draft, resolve: value => finish(undefined, value), reject: error => finish(error) };
         signal?.addEventListener("abort", abort, { once: true });
-        this.channel!.input.write(JSON.stringify({ ...target, create, ...(flow ? { flow: true } : {}), ...(report ? { popup_hint: true } : {}),
+        this.channel!.input.write(JSON.stringify({ ...target, create, ...(flow ? { flow: true } : {}), ...(leaf ? { leaf: true } : {}), ...(report ? { popup_hint: true } : {}),
           ...(draft ? "active" in draft ? {active:true} : { draft: draft.expected, bounds: draft.bounds, draft_kind: draft.kind ?? "plain" } : {}) }) + "\n", error => {
           if (error) finish(error);
         });

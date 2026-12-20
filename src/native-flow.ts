@@ -73,7 +73,7 @@ export class NativeFlow {
   /** Reuse only a boolean from the initial Read or the preceding verification, never its token. The
    * send phase still checks every condition, layout and identity against a fresh walk in the queue. */
   private preview(ui: UiResource, step?: FlowTick["step"]) {
-    if (this.plan.stable === 1 && step?.action)
+    if (step?.action && (this.plan.stable === 1 || step.routed))
       step.readyHint = step.before.every(c => measure(ui, c) === "satisfied") && measure(ui, step.expect) === "unsatisfied";
   }
 

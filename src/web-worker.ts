@@ -15,6 +15,7 @@ import { AgentProfileInUseError, lockAgentProfile } from "./agent-profile-lock.t
 import type { WebAction, WebDownload, WebEvaluation, WebLaunchOptions, WebLogEntry, WebSnapshotOptions, WebTab, WebTarget, WebTimelineEvent } from "./web-browser.ts";
 import type { ConditionResult, UiCondition } from "./ui-conditions.ts";
 import type { FlowReply, FlowTick } from "./window-flow.ts";
+import type { PageOfferRequest, Offer } from "./window-route.ts";
 import { pageDraft, type PageDraft, type PageDraftResult } from "./web-draft.ts";
 import { ariaTreeFromYaml, matchesAriaTemplate } from "./aria-match.ts";
 import { elementRect, framePoint, matchesViewport, pageImageSize, type CssBox, type Derive, type PageFrame, type PageGeometry } from "./web-geometry.ts";
@@ -761,6 +762,48 @@ async function check({ conditions }: { conditions: UiCondition[] }): Promise<Con
     }
   }));
 }
+/** A missing locator is not permission to click pixels. Only a single visible drawing surface with no
+ * other controls, frames, editable fields, or modal content can offer an explicitly scoped visual route. */
+async function routeProbe(args: PageOfferRequest): Promise<Offer> {
+  const blocked = (reason:string):Offer => ({kind:"blocked",reason});
+  const tab = current(), page=tab.page;
+  const live=()=>!!args.revision && tab===active && flowRevision()===args.revision && page.frames().length===1;
+  if(!live() || await pageBlocked(tab))return blocked("blocked-context");
+  const locator=page.getByRole(args.role,{name:args.label,exact:true,includeHidden:true});
+  const n=await locator.count();
+  if(!n){
+    const painted=args.role==="button" && await page.evaluate(()=>{
+      const canvases=document.querySelectorAll("canvas");
+      if(canvases.length!==1||document.querySelector('button,input,textarea,select,a[href],iframe,object,embed,[role],[contenteditable],[tabindex]'))return false;
+      const c=canvases[0],b=c.getBoundingClientRect();
+      return b.width>=24 && b.height>=24 && getComputedStyle(c).visibility==="visible" &&
+        document.elementFromPoint(b.x+b.width/2,b.y+b.height/2)===c;
+    });
+    return painted&&live() ? {kind:"painted"} : blocked("no-safe-control");
+  }
+  if(n!==1)return blocked("ambiguous");
+  if(!await locator.isVisible() || !await locator.isEnabled({timeout:700}))return blocked("unavailable");
+  const valid=await locator.evaluate((el,role)=>{
+    if(!el.isConnected || el.closest('[inert],[hidden],[aria-disabled="true"],[aria-hidden="true"],dialog,[role="dialog"],a[href]'))return false;
+    if(role==="button")return el instanceof HTMLButtonElement && !el.disabled && !el.form && !el.hasAttribute('formaction');
+    return (el instanceof HTMLTextAreaElement||el instanceof HTMLInputElement&&el.type==="text") &&
+      !el.readOnly && !/password|one-time-code|cc-|webauthn/i.test(el.autocomplete);
+  },args.role,{timeout:700});
+  if(!valid||!live())return blocked("unsupported-control");
+  const snapshot=await locator.ariaSnapshot({mode:"ai",depth:1,timeout:700});
+  const ref=snapshot.split("\n",1)[0]?.match(/\[ref=((?:f\d+)?e\d+)\]/)?.[1];
+  if(!ref||!live()||await pageBlocked(tab))return blocked("no-bound-ref");
+  const concrete=await page.getByRef(ref).elementHandles();
+  try {
+    if(concrete.length!==1||!await locator.evaluate((el,original)=>el===original,concrete[0],{timeout:700})||!live())return blocked("target-replaced");
+    if (args.expect && args.role==="button") {
+      const test = await untilDialog(tab,check({conditions:[{target:{test_id:args.expect.test_id,exact:true},value:args.expect.value}]}));
+      if(test==="dialog" || test[0]?.verdict!=="unsatisfied" || !live())return blocked("ambiguous-or-already-applied");
+    }
+    return {kind:"control",ref};
+  } finally { await Promise.allSettled(concrete.map(h=>h.dispose())); }
+}
+
 /** One read-only probe or one guarded dispatch. No plan, polling loop or automatic retry lives in this worker. */
 async function flow(tick: FlowTick, signal: AbortSignal): Promise<FlowReply> {
   const { revision, phase, step } = tick;
@@ -792,6 +835,16 @@ async function flow(tick: FlowTick, signal: AbortSignal): Promise<FlowReply> {
     try {
       if (elements.length !== 1) return stop("Target lost or ambiguous before dispatch.");
       const element = elements[0];
+      if (step.routeRef) {
+        const bound=await untilDialog(tab,page.getByRef(step.routeRef).elementHandles());
+        if(bound==="dialog")return stop("Dialog before routed dispatch.");
+        try {
+          if (action.action!=="click" || bound.length!==1 || page.frames().length!==1 ||
+              await untilDialog(tab,element.evaluate((el,original)=>el===original && el instanceof HTMLButtonElement && el.isConnected &&
+                !el.disabled && !el.form && !el.hasAttribute('formaction') && !el.closest('[inert],[hidden],[aria-disabled="true"],a[href]'),bound[0]))!==true)
+            return stop("Routed control identity or capability changed.");
+        }finally{await Promise.allSettled(bound.map(h=>h.dispose()));}
+      }
       const sensitive = await untilDialog(tab, element.evaluate(el => !(el instanceof Element) || !el.isConnected ||
         !!el.closest('input[type="password" i],input[type="file" i],[autocomplete="one-time-code" i],[autocomplete^="cc-" i]')));
       if (sensitive !== false || await blocked()) return stop("Sensitive control, dialog or changed page.");
@@ -909,7 +962,7 @@ async function capturePageFrame() {
 }
 
 /** Check the exact capture immediately before any mouse or keyboard input, on the browser worker. */
-async function clickPageFrame(action: WebAction & { frameId?: string }, visual?: AbortSignal, relocated = false) {
+async function clickPageFrame(action: WebAction & { frameId?: string }, visual?: AbortSignal, relocated = false, routed = false) {
   const frame = pageFrame, tab = active;
   const stale = () => Error('This page-image frame is no longer current for this browser tab. Read the window with page-image again. Nothing was sent.');
   if (!frame || frame.spent || frame.frame.id !== action.frameId || !tab || frame.tab !== tab) throw stale();
@@ -925,6 +978,11 @@ async function clickPageFrame(action: WebAction & { frameId?: string }, visual?:
     throw stale();
   }
   if (visual) {
+    if (routed && await untilDialog(tab,page.evaluate(({x,y})=>{
+      const targets=document.querySelectorAll("canvas");
+      return targets.length===1 && document.elementFromPoint(x,y)===targets[0] &&
+        !document.querySelector('button,input,textarea,select,a[href],iframe,object,embed,[role],[contenteditable],[tabindex]');
+    },point))!==true) return {state:"stop",reason:"Routed canvas is no longer alone or unobscured."};
     if (visual.aborted || !frame.revision || flowRevision() !== frame.revision) throw stale();
     if (relocated && performance.now() - frame.capturedAt > 250)
       return { state:"stop", reason:"Relocated target expired before dispatch." };
@@ -944,7 +1002,7 @@ async function clickPageFrame(action: WebAction & { frameId?: string }, visual?:
 
 /** Each visual tick inherits the original page frame's tab, document and exact scroll/zoom geometry.
  * Only the most recent fresh frame may be clicked, once. No locator, page history or snapshot read. */
-async function visualFrame(args: { origin:string; frameId?:string; point?:{ x:number; y:number }; relocated?:boolean }, signal: AbortSignal) {
+async function visualFrame(args: { origin:string; frameId?:string; point?:{ x:number; y:number }; relocated?:boolean; routed?:boolean }, signal: AbortSignal) {
   const prior = pageFrame;
   const stop = () => ({ state:"stop", reason:"The page, viewport or visual frame changed." });
   if (!prior?.revision || prior.origin !== args.origin || prior.tab !== active || signal.aborted ||
@@ -954,7 +1012,7 @@ async function visualFrame(args: { origin:string; frameId?:string; point?:{ x:nu
     return clickPageFrame({ action:"timeline", frameId:args.frameId, events:[
       { type:"move", at_ms:0, x:args.point.x, y:args.point.y },
       { type:"button_down", at_ms:0, button:"left" }, { type:"button_up", at_ms:0, button:"left" },
-    ] }, signal, args.relocated);
+    ] }, signal, args.relocated, args.routed);
   }
   const shot = await capturePageFrame();
   const fresh = pageFrame;
@@ -1046,7 +1104,7 @@ if ($p.ExitCode -ne 0) { throw 'The owned browser exited abnormally' }`;
   return {};
 }
 
-const operations: Record<string, (args: never) => Promise<unknown>> = { open, approve, snapshot, act, check, screenshot, capturePageFrame, close };
+const operations: Record<string, (args: never) => Promise<unknown>> = { open, approve, snapshot, act, check, screenshot, capturePageFrame, routeProbe, close };
 const input = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
 // A cancelled request may still be running. Never let close overtake an unfinished open or approval.
 let operationsTail: Promise<void> = Promise.resolve();

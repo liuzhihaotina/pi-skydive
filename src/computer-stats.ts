@@ -1,0 +1,61 @@
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+
+/** Last settled computer run only. No prompts, arguments, tool results, screenshots, paths or payloads. */
+export class ComputerStats {
+  private run?: {
+    start: number; turns: number; requests: number; calls: number; errors: number; routeCalls: number;
+    active: Set<string>; busy: number; since: number; first?: number; last?: number;
+  };
+  private last?: string;
+  constructor(private readonly clock = () => performance.now()) {}
+  start() {
+    // Automatic continuations and retries can start another low-level run before agent_settled.
+    this.run ??= { start: this.clock(), turns:0, requests:0, calls:0, errors:0, routeCalls:0, active:new Set(), busy:0, since:0 };
+  }
+  turn() { if(this.run)this.run.turns++; }
+  request() { if(this.run)this.run.requests++; }
+  begin(id:string, name:string) {
+    const r=this.run;
+    if(!r || !name.startsWith("computer_") || r.active.has(id))return;
+    const now=this.clock();
+    if(!r.active.size)r.since=now;
+    r.first??=now;r.active.add(id);r.calls++;
+    if(name==="computer_route")r.routeCalls++;
+  }
+  end(id:string, failed:boolean) {
+    const r=this.run;
+    if(!r?.active.delete(id))return;
+    r.last=this.clock(); if(failed)r.errors++;
+    if(!r.active.size)r.busy+=r.last-r.since;
+  }
+  settle(aborted:boolean) {
+    const r=this.run;this.run=undefined;
+    if(!r||r.first===undefined)return;
+    const now=this.clock();
+    if(r.active.size)r.busy+=now-r.since;
+    const last=r.active.size?now:r.last??now;
+    this.last=`Computer run ${aborted?"aborted":"settled"}: ${Math.round(now-r.start)} ms from agent start, `+
+      `${r.turns} turns, provider request events: ${r.requests||"not exposed"}. `+
+      `${r.calls} computer tool starts (${r.routeCalls} routed, ${r.errors} errors, ${r.active.size} unfinished), `+
+      `${Math.round(r.busy)} ms overlapping tool intervals counted once; first-to-last tool ${Math.round(last-r.first)} ms. `+
+      "Includes scheduling; request events do not measure inference time or billing.";
+  }
+  reset() { this.run=undefined;this.last=undefined; }
+  report() {return this.last??"No settled computer run in this session.";}
+}
+
+export function registerComputerStats(pi:ExtensionAPI) {
+  const stats=new ComputerStats();
+  pi.on("session_start",()=>{stats.reset();});
+  pi.on("session_tree",()=>{stats.reset();});
+  pi.on("session_shutdown",()=>{stats.reset();});
+  pi.on("agent_start",()=>{stats.start();});
+  pi.on("turn_start",()=>{stats.turn();});
+  // Do not read the payload and never return a replacement value to the provider hook.
+  pi.on("before_provider_request",()=>{stats.request();});
+  pi.on("tool_execution_start",e=>{stats.begin(e.toolCallId,e.toolName);});
+  pi.on("tool_execution_end",e=>{stats.end(e.toolCallId,e.isError);});
+  pi.on("agent_settled",e=>{stats.settle(e.aborted);});
+  pi.registerCommand("computer-stats",{description:"Show aggregate in-memory timings for this session's latest settled computer task.",
+    handler:async(_args,ctx)=>{ctx.ui.notify(stats.report(),"info");}});
+}

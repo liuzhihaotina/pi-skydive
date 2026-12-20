@@ -22,7 +22,8 @@ class FlowWindow {
         var submit = new Button {Name="Submit", Text="Search", Left=315, Top=50, Width=100, Height=35};
         var status = new Label {Name="Result", Text="Waiting", Left=20, Top=105, Width=260, Height=30};
         var pick = new Button {Name="Pick", Text="Pick result", Enabled=false, Left=20, Top=150, Width=140, Height=35};
-        var wait = new Timer {Interval=340};
+        var wait = new Timer {Interval=scenario=="route"?90:340};
+        int reported=0;
         field.TextChanged += delegate { record("input"); };
         submit.Click += delegate {
             record("submit"); pick.Enabled=false; status.Text="Pending";
@@ -35,7 +36,7 @@ class FlowWindow {
             if (scenario!="slow") wait.Start();
         };
         wait.Tick += delegate {
-            wait.Stop(); status.Text="Found " + field.Text; pick.Enabled=true;
+            wait.Stop(); status.Text=scenario=="route"?"Ready "+(++reported):"Found " + field.Text; pick.Enabled=true;
             if (scenario=="duplicate") f.Controls.Add(new Button {Text="Pick result", Left=190, Top=150, Width=140, Height=35});
             record("ready");
         };

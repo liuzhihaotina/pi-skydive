@@ -268,6 +268,12 @@ export class McpDriver implements Driver {
       await this.windowIdentity.identify(target, false, undefined, true) === identity;
   }
 
+  /** A leaf is only a prefilter. A separate raw UIA root probe must also prove absence of child controls. */
+  async leafWindowReady(target: WindowTarget, identity: string): Promise<boolean> {
+    return !this.sourceDomain && !this.inputStopped && !!this.windowIdentity &&
+      await this.windowIdentity.identify(target, false, undefined, true, undefined, undefined, true) === identity;
+  }
+
   /** Reuse startup for an operation already taking the native driver route. */
   async connectDesktopActivity(signal?: AbortSignal): Promise<boolean> {
     if (!this.desktopActivity || this.activityClosed || this.humanStop?.stopped || signal?.aborted) return false;

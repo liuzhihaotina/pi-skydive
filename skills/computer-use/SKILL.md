@@ -34,6 +34,12 @@ For a series of actions, use `computer_session` to begin on the host machine bef
 - Put several known steps into one Codemode script that checks each receipt and stops at a refusal or an unknown outcome.
 - Each input call returns after its change list: about 0.2 s on a light page, up to 2 s on a heavy animated one. Against a moving target, send the whole manoeuvre as one `computer_timeline` planned from a measured motion model, not as a loop of short calls.
 
+### Single-action routing (fast trial)
+
+- `computer_route` chooses a route before a single operation. Use `inspect` on a local, claimed Windows window for aggregate UIA counts only. Never treat this as a successful click, a list of writable fields or permission to act. Zero or timed-out counts do not establish a painted surface.
+- For a session-opened, claimed local window, `locate` checks a button label, `draft` fills an empty named textbox without submitting, and `click` targets an allowlisted button with a separate exact `expect:{test_id,value}`. The optional `visual` alternative requires a known inert drawing surface, the same visible label, an independent anchor, bounded search region and separate colour result. Only use `active:true` on an already focused Windows test window with explicit foreground authorization. No coordinate guessing, bypassing a refusal or replaying a missing effect.
+- Prefer the ordinary UI/DOM tools when exploring, and `computer_flow` for already known multi-step plans. Never use automatic routes for credentials, sending, permissions, payments, installation, overwriting or deletion. `/computer-stats` displays timing for the most recent settled computer run; counts may include retries, not billable model calls.
+
 ### Exact drafts and independent output signals (fast trial)
 
 - Use `computer_draft` with `action:"auto"`, the current observation address, one Edit hint (`1:b`) or a disposable browser DOM ref (`e4` or `f1e4`) as `target`, and the exact final `text`. Only local session-opened targets. Focus native editors first. Use LF for line breaks. Prefer empty fields; provide `before` only for an explicitly authorized exact plain-text replacement. Never use it for credentials, sending, terminal input, live commands, payment or formatted content. Check `outcome` and `route`. On refusal, mismatch, cancellation or uncertainty, stop and read again; never switch routes to replay.
