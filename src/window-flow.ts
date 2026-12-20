@@ -65,6 +65,8 @@ export function flowRequest(raw: unknown): { id: string; action: "status" | "wai
   }
   if (p.visual) {
     const visual = structuredClone(p.visual);
+    if (visual.steps.some(s=>s.when?.match==="semantic") && (p.action!=="run" || (p.timeout_ms??5000)>5000))
+      throw Error("Use semantic evidence only in one synchronous run of at most 5000 ms.");
     if (visual.active && (p.action !== "run" || p.observation.startsWith("frame:") || (p.timeout_ms ?? 5000)>5000))
       throw Error("An active click is Windows only, synchronous run, at most 5000 ms.");
     if (p.stable === 1) throw Error("Visual checks need at least two consecutive matches.");

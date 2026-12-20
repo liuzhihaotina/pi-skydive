@@ -15,13 +15,15 @@ class ShapeWindow : Form {
     bool moving, arrived, success;
     Rectangle original, target, distractor, destination;
     void Note(string name) { journal.WriteLine(name + " " + timer.ElapsedMilliseconds); }
+    bool changed;
     void SetScene(string command) {
+        if (command == "perturb") { changed=true;Refresh();Note("changed");return; }
         if (command == "go") {
             moving=true; timer.Restart(); Note("move"); return;
         }
         var parts=command.Split(' ');
         kind=parts[0]; trial=int.Parse(parts[1]);
-        moving=arrived=success=false; presses=0;
+        moving=arrived=success=changed=false; presses=0;
         target=original=new Rectangle(58+(trial*29)%74,144+(trial*9)%27,64,64);
         int size=kind=="small"?48:kind=="large"?96:80;
         destination=new Rectangle(455+(trial*43)%142,108+(trial*31)%73,size,size);
@@ -71,21 +73,60 @@ class ShapeWindow : Form {
             g.FillRectangle(Brushes.White,x+s/8,y+s*3/8,s*3/4,s/4);
         }
     }
+    void Card(Graphics g,Rectangle r,string label,bool dark) {
+        using(var fill=new SolidBrush(dark ? Color.FromArgb(52,94,166) : Color.FromArgb(246,248,251)))
+        using(var ink=new SolidBrush(dark ? Color.White : Color.FromArgb(19,30,48)))
+        using(var font=new Font("Microsoft YaHei",24,FontStyle.Regular,GraphicsUnit.Pixel))
+        using(var style=new StringFormat {Alignment=StringAlignment.Center,LineAlignment=StringAlignment.Center}) {
+            g.FillRectangle(fill,r);
+            if(label=="lens"||label=="ring") {
+                using(var line=new Pen(ink,4)) {
+                    g.DrawEllipse(line,r.X+10,r.Y+10,25,25);
+                    if(label=="lens")g.DrawLine(line,r.X+31,r.Y+31,r.X+45,r.Y+45);
+                }
+            } else g.DrawString(label,font,ink,r,style);
+        }
+    }
+    void Words(Graphics g) {
+        bool dark=trial%2==1, en=kind.EndsWith("en");
+        g.SmoothingMode=System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+        g.TextRenderingHint=System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+        string cancel=en ? "Cancel" : "\u53d6\u6d88";
+        string search=en ? "Search" : "\u641c\u7d22";
+        int start=106+trial*13%67;
+        var box=new Rectangle(start,93,223,56);
+        var lens=new Rectangle(box.Right+20,93,56,56);
+        var button=new Rectangle(460+(trial*19)%110,229,141,54);
+        target=kind.StartsWith("word-lens") ? lens : button;
+        Card(g,new Rectangle(26,93,56,56),"lens",dark);
+        Card(g,box,search,dark);
+        Card(g,lens,kind=="word-ring"?"ring":"lens",dark);
+        if(kind=="word-duplicate-icon")Card(g,new Rectangle(lens.Right+16,93,56,56),"lens",dark);
+        Card(g,new Rectangle(584,93,132,56),kind=="word-duplicate-anchor"?search:cancel,dark);
+        Card(g,new Rectangle(225,229,149,54),kind=="word-duplicate-text"?cancel:(en?"Apply":"\u786e\u8ba4"),dark);
+        Card(g,button,kind=="word-other"?"\u4e0d\u53d6\u6d88":changed&&kind=="word-change"?"\u7ee7\u7eed":cancel,dark);
+        if(changed && kind=="word-cover")g.FillRectangle(Brushes.Red,button.X+50,button.Y+10,40,35);
+        if(changed && kind=="word-reference")g.FillRectangle(Brushes.Orange,box.X+20,box.Y+10,40,35);
+    }
     protected override void OnPaint(PaintEventArgs e) {
         var g=e.Graphics;
         g.FillRectangle(Brushes.White,18,16,56,40);
         g.FillRectangle(arrived&&kind=="anchor"?Brushes.Orange:Brushes.Black,18,16,28,40);
-        g.DrawString("V11  /  PIXEL LAB     +    Find the moving plus",Font,Brushes.White,96,22);
         g.FillRectangle(Brushes.SlateGray,12,70,735,1);
-        Tile(g,distractor,arrived&&kind=="duplicate",false);
-        if(!arrived||kind!="missing") Tile(g,target,true,arrived);
-        if(arrived&&kind=="covered")g.FillRectangle(Brushes.Red,target.X+target.Width/2-3,target.Y+target.Height/2-3,7,7);
+        if(kind.StartsWith("word-")) {
+            g.DrawString("V12  /  LOCAL OCR     |     "+kind,Font,Brushes.White,96,22);Words(g);
+        } else {
+            g.DrawString("V11  /  PIXEL LAB     +    Find the moving plus",Font,Brushes.White,96,22);
+            Tile(g,distractor,arrived&&kind=="duplicate",false);
+            if(!arrived||kind!="missing") Tile(g,target,true,arrived);
+            if(arrived&&kind=="covered")g.FillRectangle(Brushes.Red,target.X+target.Width/2-3,target.Y+target.Height/2-3,7,7);
+        }
         g.FillRectangle(success?Brushes.LimeGreen:Brushes.SlateGray,611,318,114,42);
         g.DrawString(success?"Accepted":"Waiting",Font,Brushes.White,478,325);
         g.FillRectangle(Brushes.Orange,20+(int)(timer.ElapsedMilliseconds/5%370),328,28,7);
     }
     protected override void OnMouseDown(MouseEventArgs e) {
-        bool hit=arrived && target.Contains(e.Location) && e.Button==MouseButtons.Left && ++presses==1;
+        bool hit=(arrived||kind.StartsWith("word-")) && target.Contains(e.Location) && e.Button==MouseButtons.Left && ++presses==1;
         Note(hit?"hit":"wrong");
         if(hit && kind!="noop")success=true;
         Refresh();

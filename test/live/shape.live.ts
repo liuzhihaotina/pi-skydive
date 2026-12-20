@@ -12,7 +12,8 @@ import { McpDriver } from "../../src/driver.ts";
 import { findBundledRuntime } from "../../src/native-runtime.ts";
 import { HumanStop } from "../../src/human-stop.ts";
 
-const enabled=process.platform==="win32" && process.env.LIVE_MACHINE==="local" && process.env.LIVE_SHAPE==="1";
+const semantic=process.env.LIVE_SEMANTIC==="1";
+const enabled=process.platform==="win32" && process.env.LIVE_MACHINE==="local" && (process.env.LIVE_SHAPE==="1" || semantic);
 const within={x:12,y:80,width:736,height:220}, anchor={x:22,y:22,width:46,height:28};
 const expectLamp={x:630,y:326,width:60,height:24,match:"#32CD32"};
 const now=()=>Math.round(performance.now()*10)/10;
@@ -75,7 +76,11 @@ test.skipIf(!enabled)("SAFE WinForms: discover a drawn control, track rescaling 
     // Explicit fixture setup before the baseline. The product must never focus a window to satisfy the guard.
     if(!(state.details.state?.state as {foreground_at_target?:boolean})?.foreground_at_target)
       expect((await r.manageWindow(win,cwd,{action:"focus"})).details.status).toBe("delivered");
-    const cases=process.env.LIVE_SHAPE_QUICK==="1"?["large","duplicate","covered"]:
+    const quick=process.env.LIVE_SHAPE_QUICK==="1";
+    const words=quick?["word-lens","word-cancel","word-duplicate-text","word-change"]:
+      ["word-lens","word-cancel","word-lens","word-lens-en","word-cancel-en","word-lens","word-cancel","word-cancel-en","word-lens-en",
+        "word-duplicate-text","word-duplicate-icon","word-duplicate-anchor","word-ring","word-other","word-change","word-cover","word-reference"];
+    const cases=semantic?words:quick?["large","duplicate","covered"]:
       ["normal","small","large","normal","large","small","normal","duplicate","covered","missing","anchor","late","noop","popup"];
     for(const [i,kind] of cases.entries()){
       expect(human.stopped).toBe(false);
@@ -86,6 +91,34 @@ test.skipIf(!enabled)("SAFE WinForms: discover a drawn control, track rescaling 
       tracking=true;const begin=now();const view=(await r.read(win,cwd,["image",'capture:{"maxLongEdge":960,"scale":1}']))!;
       expect(view.details.captured).toEqual({image:true,ui:false});
       const observation=r.shorten("computer:observation/"+view.details.observation_id);
+      if(semantic){
+        const lens=/^word-(lens|duplicate-icon|duplicate-anchor|ring|reference)/.test(kind);
+        const find=kind.endsWith("-en") ? (lens ? {icon:"magnifier",relative:{text:"Search",side:"right"}} : {text:"Cancel",zone:"bottom"}) :
+          (lens ? "搜索框右边的放大镜" : "弹窗底部的取消按钮");
+        const result=await r.vision({observation,within,find},cwd);const located=result.semantic!;
+        expect(shots).toBe(1);expect(walks).toBe(0);expect(located.passes).toBe(2);
+        const common={kind,i,verdict:located.verdict,passes:located.passes,ocr:located.ocr_ms,resolve:result.elapsed_ms,
+          surfaces:located.surfaces,target:located.target,point:located.point};
+        if(kind.includes("duplicate")||kind==="word-ring"||kind==="word-other"||!located.when){
+          console.log("SEM-WIN",JSON.stringify({...common,clicks,shots,walks}));
+          expect(located.when).toBeUndefined();expect(clicks).toBe(0);
+          expect(located.verdict).toBe(kind.includes("duplicate")?"ambiguous":"missing");
+          expect(kind.includes("duplicate")||kind==="word-ring"||kind==="word-other").toBe(true);
+          tracking=false;continue;
+        }
+        const change=["word-change","word-cover","word-reference"].includes(kind);
+        if(change){child!.stdin!.write("perturb\n");for(let j=0;j<80&&!events.some(e=>e.name==="changed");j++)await sleep(10);await sleep(80);}
+        const flowStart=now();
+        const request={action:"run",observation,visual:{active:true,anchor,steps:[{action:"click",when:located.when,expect:expectLamp}]},timeout_ms:4500,stable:2};
+        const done=await r.flow(request,cwd);const end=now();tracking=false;await sleep(65);
+        console.log("SEM-WIN",JSON.stringify({...common,clicks,shots,walks,status:done.outcome,reason:done.reason,flow:+(end-flowStart).toFixed(1),
+          inclRead:+(end-begin).toFixed(1),events,attempts:done.action_attempts}));
+        expect(blocked).toBe(false);expect(walks).toBe(0);
+        expect(done.outcome).toBe(change?"stopped":"verified");expect(clicks).toBe(change?0:1);
+        expect(events.map(e=>e.name)).toEqual(change?["armed","changed"]:["armed","hit"]);
+        if(change)expect(done.reason).toMatch(/changed/);
+        await expect(r.flow(request,cwd)).rejects.toThrow();continue;
+      }
       const report=await r.vision({observation,within},cwd);
       expect(shots).toBe(1);expect(r.grantsAuthority(r.address(observation))).toBe(true);
       expect(report.candidates,JSON.stringify(report)).toHaveLength(2);

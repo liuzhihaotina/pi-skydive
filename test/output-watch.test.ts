@@ -81,6 +81,16 @@ test("deletion and an unrelated replacement revoke file readiness; a later atomi
   expect((await f.watch.control(j.id,"wait")).outcome).toBe("verified");
 });
 
+test("an unchanged non-match does not suppress a same-size replacement or final verification",async()=>{
+  const f=await fixture();const job=await f.start();const status=()=>f.watch.control(job.id,"status");
+  const wrong=complete.replace("80%","70%");expect(wrong.length).toBe(complete.length);
+  await writeFile(f.file,wrong);await until(async()=>(await status()).file_samples>=3);
+  expect((await status()).file_ready).toBe(false);
+  await writeFile(f.file+".part",complete);await rename(f.file+".part",f.file);
+  await until(async()=>(await status()).file_ready);f.cfg.visible=true;
+  expect(await f.watch.control(job.id,"wait")).toMatchObject({outcome:"verified",bytes:Buffer.byteLength(complete)});
+});
+
 test.each(["existing","old UI","folder","race","hardlink","oversized","revoked"])("stop on %s, not a false completion",async why=>{
   const f=await fixture();
   if(why==="existing")await writeFile(f.file,complete);

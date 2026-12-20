@@ -102,26 +102,36 @@ async function outputFile(cwd:string,p:OutputStart){
   };
   await checkParent();
   if(await statFile(path))throw Error("Pre-existing file");
-  return {path, async sample():Promise<{ version:string; bytes:number; matches:boolean }|undefined>{
+  // An open destination can block a writer's atomic rename on Windows. Do not keep
+  // re-opening a known partial version between notifications. Never cache a success.
+  let rejected: { version:string; revision:number; at:number } | undefined;
+  return {path, async sample(revision:number,final=false):Promise<{ version:string; bytes:number; matches:boolean }|undefined>{
     await checkParent();const st=await statFile(path);
-    if(!st)return;
+    if(!st){rejected=undefined;return;}
     if(!st.isFile()||st.isSymbolicLink()||st.nlink!==1n||st.size>BigInt(maxBytes)||await realpath(path)!==path)throw Error("Unsafe output");
     const version=`${st.dev}:${st.ino}:${st.mtimeNs}:${st.ctimeNs}:${st.size}`;
     const same=(s:typeof st|undefined)=>s?.isFile()&&s.nlink===1n&&`${s.dev}:${s.ino}:${s.mtimeNs}:${s.ctimeNs}:${s.size}`===version;
     const partial={version,bytes:Number(st.size),matches:false};
     if(!st.size)return partial;
+    if(!final && rejected?.version===version && rejected.revision===revision && performance.now()-rejected.at<1000)return partial;
+    rejected=undefined;
+    const bytes=Buffer.alloc(Number(st.size));
     const handle=await open(path,"r");
     try {
       if(!same(await handle.stat({bigint:true})))return partial;
-      const bytes=Buffer.alloc(Number(st.size));const read=await handle.read(bytes,0,bytes.length,0);
-      await checkParent();
-      if(read.bytesRead!==bytes.length||!same(await handle.stat({bigint:true}))||!same(await statFile(path)))return partial;
-      let text:string;
-      try { text=new TextDecoder("utf-8",{fatal:true}).decode(bytes); if(extname(path).toLowerCase()===".json")JSON.parse(text); }
-      catch{return partial;}
-      if(/\.html$/i.test(path)&&!/<\/html>\s*$/i.test(text))return partial;
-      return {...partial,matches:p.contains.every(t=>text.includes(t))};
+      const read=await handle.read(bytes,0,bytes.length,0);
+      if(read.bytesRead!==bytes.length||!same(await handle.stat({bigint:true})))return partial;
     }finally{await handle.close();}
+    await checkParent();
+    if(!same(await statFile(path)))return partial;
+    let matches=false;
+    try {
+      const text=new TextDecoder("utf-8",{fatal:true}).decode(bytes);
+      if(extname(path).toLowerCase()===".json")JSON.parse(text);
+      matches=(!/\.html$/i.test(path)||/<\/html>\s*$/i.test(text)) && p.contains.every(t=>text.includes(t));
+    } catch { /* Incomplete UTF-8 or JSON is not ready. */ }
+    if(!matches)rejected={version,revision,at:performance.now()};
+    return {...partial,matches};
   }};
 }
 interface Job { ref:string; started:number; clock:number; stop:AbortController; receipt:OutputReceipt; done:Promise<void> }
@@ -165,7 +175,7 @@ export class OutputWatches {
         while(!signal.aborted){
           guard();
           if(dirty||time()-checked>= (r.file_ready?500:140)){
-            const seq=revision;dirty=false;checked=time();const read=await file.sample();guard();r.file_samples++;
+            const seq=revision;dirty=false;checked=time();const read=await file.sample(seq);guard();r.file_samples++;
             if(seq!==revision){await delay(40,undefined,{signal});continue;}
             if(read)r.file_seen_ms??=time();
             if(!read?.matches||version!==read.version){version=read?.matches?read.version:"";versionAt=time();r.file_ready=false;delete r.bytes;}
@@ -179,7 +189,7 @@ export class OutputWatches {
         uiHits=matched?uiHits+1:0;r.ui_ready=uiHits>=2;
         if(r.ui_ready)r.ui_ready_ms??=time();
         if(r.ui_ready&&r.file_ready){
-          const seq=revision, expected=version;const last=await file.sample();guard();r.file_samples++;
+          const seq=revision, expected=version;const last=await file.sample(seq,true);guard();r.file_samples++;
           if(r.file_ready&&seq===revision&&last?.matches&&last.version===expected){r.outcome="verified";break;}
           r.file_ready=false;dirty=true;
         }

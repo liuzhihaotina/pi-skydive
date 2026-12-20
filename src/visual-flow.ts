@@ -6,6 +6,7 @@ import { screenRect } from "./highlight-geometry.ts";
 import { shellDesktop } from "./shell-desktop.ts";
 import { LocalTemplate, sameLocation } from "./visual-locator.ts";
 import { searchRegion, ShapeLocator } from "./visual-shape.ts";
+import type { SemanticPin } from "./visual-query.ts";
 import type { Action, ComputerResult, WindowFrame, WindowTarget } from "./session.ts";
 import type { FlowReply, FlowTick } from "./window-flow.ts";
 import type { WebAction } from "./web-browser.ts";
@@ -14,7 +15,8 @@ const origin = Type.Integer({ minimum: 0, maximum: 2047 });
 const side = Type.Integer({ minimum: 8, maximum: 256 });
 const box = { x: origin, y: origin, width: side, height: side };
 const rule = Type.Object({ ...box,
-  match: Type.String({ pattern: "^(same|shape|changed|#[0-9a-fA-F]{6})$", description: "same = original patch; shape = distinctive computer_vision box with within; changed = wait only; or #RRGGBB. Image pixels only." }),
+  match: Type.String({ pattern: "^(same|shape|semantic|changed|#[0-9a-fA-F]{6})$", description: "same = original patch; shape = distinctive computer_vision box with within; semantic = copy the complete returned when; changed = wait only; or #RRGGBB. Image pixels only." }),
+  ticket: Type.Optional(Type.String({pattern:"^[a-f0-9-]{36}$",description:"Only a semantic when returned by computer_vision."})),
   within: Type.Optional(searchRegion),
   search_px: Type.Optional(Type.Integer({ minimum: 1, maximum: 96, description: "Opt-in radius around a distinctive same patch (12..64 pixels per side). Only wait or click trigger. Ambiguity stops." })),
   min_shift_px: Type.Optional(Type.Integer({ minimum: 1, maximum: 2048, description: "Minimum displacement on either axis. Requires search_px or shape with within." })),
@@ -22,7 +24,7 @@ const rule = Type.Object({ ...box,
   percent: Type.Optional(Type.Integer({ minimum: 5, maximum: 100, description: "Minimum matching area. Defaults: color 90%, same 98%, changed 15%." })),
 }, { additionalProperties: false });
 export const visualSchema = Type.Object({
-  active: Type.Optional(Type.Literal(true, {description:"Opt-in only: run one shape click in the already foreground, focused, session-opened Windows window. No activation or fallback."})),
+  active: Type.Optional(Type.Literal(true, {description:"Opt-in only: run one shape or semantic click in the already foreground, focused, session-opened Windows window. No activation or fallback."})),
   anchor: Type.Optional(Type.Object(box, {additionalProperties: false, description: "Required for input: separate, unchanging, high-contrast patch in the initial image."})),
   steps: Type.Array(Type.Object({ action: StringEnum(["wait", "click", "space"] as const), when: Type.Optional(rule), expect: rule },
     { additionalProperties: false }), {minItems: 1, maxItems: 6}),
@@ -34,16 +36,23 @@ export const movesTarget = (spec: VisualSpec) => spec.steps.some(s => s.when?.wi
 
 /** Validate the entire plan before consuming any observation. No arbitrary keys or unconstrained points. */
 export function visualSteps(spec: VisualSpec): VisualStep[] {
-  if (spec.active && (spec.steps.length !== 1 || spec.steps[0].action !== "click" || spec.steps[0].when?.match !== "shape"))
-    throw Error("active requires exactly one anchored Windows shape click.");
+  if (spec.active && (spec.steps.length !== 1 || spec.steps[0].action !== "click" || !["shape","semantic"].includes(spec.steps[0].when?.match ?? "")))
+    throw Error("active requires exactly one anchored Windows shape or semantic click.");
   const validate = (r: Rule, readOnly: boolean) => {
+    if (r.match === "semantic") {
+      if (readOnly || !r.ticket || !r.within || r.width !== 9 || r.height !== 9 || r.min_shift_px !== undefined ||
+          r.tolerance !== undefined || r.percent !== undefined || r.search_px !== undefined || r.within.width*r.within.height > 1_048_576)
+        throw Error("Use the entire unmodified semantic when for a single click.");
+      return;
+    }
+    if (r.ticket !== undefined) throw Error("A ticket is valid only for a semantic click.");
     if (r.match === "shape") {
       if (!r.within || r.search_px !== undefined || r.percent !== undefined || r.tolerance !== undefined || Math.min(r.width,r.height)<20 ||
           r.within.width*r.within.height>1_048_576 || (r.min_shift_px ?? 0) >= Math.max(r.within.width,r.within.height))
         throw Error("shape needs the exact computer_vision box and within, with no threshold overrides.");
       return;
     }
-    if (r.within) throw Error("within is for shape only.");
+    if (r.within) throw Error("within is only for shape or a bound semantic target.");
     if (r.min_shift_px !== undefined && (!r.search_px || r.min_shift_px > r.search_px)) throw Error("min_shift_px needs a sufficient search_px radius.");
     if (r.search_px && (r.match !== "same" || Math.min(r.width,r.height) < 12 || Math.max(r.width,r.height) > 64 || (r.percent ?? 98) < 95 || (r.tolerance ?? 18) > 32))
       throw Error("Local search needs same, a 12..64 px template, percent >=95 and tolerance <=32.");
@@ -59,9 +68,9 @@ export function visualSteps(spec: VisualSpec): VisualStep[] {
     }
     if (!spec.anchor || !s.when) throw Error("Visual input needs a fixed anchor and a when condition.");
     if (s.expect.search_px || s.expect.within || (s.when.search_px && s.action !== "click")) throw Error("Relocation is only for a wait or click trigger. Keep the result fixed.");
-    if (s.when.match === "shape" && (s.action !== "click" || spec.steps.length !== 1 || !s.expect.match.startsWith("#") ||
+    if ((s.when.match === "shape" || s.when.match === "semantic") && (s.action !== "click" || spec.steps.length !== 1 || !s.expect.match.startsWith("#") ||
         (s.expect.percent ?? 90)<90 || (s.expect.tolerance ?? 18)>24))
-      throw Error("Use a single shape click with a separate fixed colour confirmation.");
+      throw Error("Use a single shape or semantic click with a separate fixed colour confirmation.");
     validate(s.when, false);
     if (isDeepStrictEqual(s.when, s.expect)) throw Error("An input must have a different expected state.");
     return { action: s.action === "click" ? { action: "click" } : { action: "press", key: "Space" }, when: s.when, expect: s.expect,
@@ -126,17 +135,17 @@ export class VisualFlow {
   private constructor(private readonly target: WindowTarget, private readonly geometry: ReturnType<typeof layout>, private readonly matcher: PixelMatcher) {}
   get size() { return this.geometry.cap; }
   private epoch?: string;
-  /** Kept only during a single explicitly active shape click. Never returned to the model. */
+  /** Kept only during a single explicitly active click. Never returned to the model. */
   acceptsActive(proof: string | undefined, verifying: boolean) {
     if (!proof) return false;
     if (verifying) return !!this.epoch && proof.split(":")[0] === this.epoch.split(":")[0];
     this.epoch ??= proof;
     return this.epoch === proof;
   }
-  static async prepare(view: ComputerResult, target: WindowTarget, frame: WindowFrame | undefined, spec: VisualSpec) {
+  static async prepare(view: ComputerResult, target: WindowTarget, frame: WindowFrame | undefined, spec: VisualSpec, pin?: SemanticPin) {
     if (!frame) throw Error("The original image is unavailable; read the window with image again.");
     const geometry = layout(view, target, frame);
-    const flow = new VisualFlow(target, geometry, await PixelMatcher.prepare(frame.png, geometry, spec));
+    const flow = new VisualFlow(target, geometry, await PixelMatcher.prepare(frame.png, geometry, spec, pin));
     flow.matcher.remember(view.details.state!.capture_id as string);
     return flow;
   }
@@ -167,12 +176,12 @@ async function decode(png: Buffer, geometry: {width:number; height:number}) {
 export class PixelMatcher {
   private readonly seen = new Set<string>();
   private readonly searches = new Map<Rule, LocalTemplate | ShapeLocator>();
-  private constructor(private readonly baseline: PixelFrame, private readonly anchor?: PixelBox) {}
+  private constructor(private readonly baseline: PixelFrame, private readonly anchor?: PixelBox, private readonly pin?: SemanticPin) {}
   remember(id: string) { this.seen.add(id); }
-  static async prepare(png: Buffer, size: {width:number; height:number}, spec: VisualSpec) {
+  static async prepare(png: Buffer, size: {width:number; height:number}, spec: VisualSpec, pin?: SemanticPin) {
     if (![size.width, size.height].every(n => Number.isSafeInteger(n) && n >= 8 && n <= 2048)) throw Error("Unsupported frame size.");
     const base = await decode(png, size);
-    const matcher = new PixelMatcher(base, spec.anchor);
+    const matcher = new PixelMatcher(base, spec.anchor, pin);
     if (spec.anchor && (!inside(spec.anchor, base) || !textured(base, spec.anchor))) throw Error("Choose a visible, high-contrast anchor inside the image.");
     for (const step of spec.steps) for (const rule of [step.when, step.expect]) {
       if (!rule) continue;
@@ -183,8 +192,12 @@ export class PixelMatcher {
       if (rule === step.when && rule.match === "same" && !textured(base, rule)) throw Error("A template trigger needs a distinctive pattern.");
       if (r || rule.within) {
         if (rule === step.when && overlaps(area, step.expect)) throw Error("Keep the result outside the search area.");
-        if (rule.within && rule === step.when && matches(base, base, step.expect)) throw Error("Result already present before shape tracking.");
-        matcher.searches.set(rule, rule.within ? new ShapeLocator(base, rule, rule.within) : new LocalTemplate(base, rule));
+        if (rule.within && rule === step.when && matches(base, base, step.expect)) throw Error("Result already present before visual tracking.");
+        if (rule.match === "semantic") {
+          if (!pin || performance.now()>=pin.expires || !isDeepStrictEqual(pin.when,rule) || !inside(area,base) ||
+              rule.x<area.x || rule.y<area.y || rule.x+rule.width>area.x+area.width || rule.y+rule.height>area.y+area.height)
+            throw Error("No bound semantic observation.");
+        } else matcher.searches.set(rule, rule.within ? new ShapeLocator(base, rule, rule.within) : new LocalTemplate(base, rule));
       }
     }
     return matcher;
@@ -198,6 +211,22 @@ export class PixelMatcher {
       const { step, phase } = tick;
       if (phase !== "verify" && matches(base, now, step.expect)) return stop("Expected pixels already present. No input sent.");
       const rule = phase === "verify" ? step.expect : step.when;
+      if (rule?.match === "semantic") {
+        // Reserve the entire final capture/dispatch budget inside the ticket lifetime.
+        if (!this.pin || performance.now()+250>=this.pin.expires || !isDeepStrictEqual(this.pin.when,rule) || !this.anchor ||
+            step.action?.action!=="click" || !rule.within) return stop("Semantic ticket expired or changed.");
+        // OCR can be expensive. Check EVERY pixel of the original scope, including the reference,
+        // competitors and whitespace. Never let a cached recognition authorize a changed frame.
+        const {x,y,width,height}=rule.within;
+        for (let row=y;row<y+height;row++) {
+          const start=(row*now.width+x)*4, end=start+width*4;
+          if (!base.data.subarray(start,end).equals(now.data.subarray(start,end))) return stop("Semantic search area changed. Nothing sent.");
+        }
+        const point=centre(rule);
+        if (phase==="ready")return {state:"matched",location:point};
+        if (phase!=="send" || !sameLocation(tick.locked,point)) return stop("Semantic target not locked.");
+        return {point};
+      }
       if (rule?.search_px || rule?.within) {
         const hit = this.searches.get(rule)?.locate(now);
         if (!hit || hit.kind === "budget") return stop("Local search exceeded its budget.");

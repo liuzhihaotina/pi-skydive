@@ -767,15 +767,17 @@ export function registerComputerTools(pi: ExtensionAPI, resources: ComputerResou
   if (resources.fast) pi.registerTool({
     ...common, name: "computer_vision", label: "Visual candidates", parameters: visionParameters,
     annotations: {readOnlyHint:true, destructiveHint:false, openWorldHint:false},
-    description: "Find distinctive, flat, filled controls with contrasting inner marks in a bounded part of the current image. CPU only; no new capture, UI tree, OCR or input. Not semantic labels or permission. Copy only x,y,width,height from one distinctive box plus the same within into a shape rule.",
+    description: "Inspect a bounded part of the current raw image. Without find: distinctive shape candidates. With find: local Windows OCR plus a text/position query or a magnifier next to a recognized label. No input. A unique low-risk result may include semantic.when for a separate guarded computer_flow run. Never assume OCR authorizes an action.",
     async execute(_id, params, signal, _update, ctx) {
       try {
         const r = await resources.vision(params, ctx.cwd, signal);
         const rows = r.candidates.map(c => `${c.x},${c.y} ${c.width}x${c.height} ${c.fill} ink=${c.ink_percent}% ${c.distinctive ? "distinctive" : "ambiguous"}`);
-        const text = [`${r.candidates.length} pixel candidates in ${r.elapsed_ms} ms. Image pixels, not screen coordinates. No input.`, ...rows].join("\n");
+        const text = r.semantic ? `Semantic vision: ${r.semantic.verdict} in ${r.elapsed_ms} ms. Image pixels only; nothing sent. ` +
+          `${JSON.stringify(r.semantic)} ${r.semantic.when ? "For an approved low-risk click copy when unchanged into one visual run with the same observation, separate anchor and colour result." : "No click ticket; inspect before proceeding."}`
+          : [`${r.candidates.length} pixel candidates in ${r.elapsed_ms} ms. Image pixels, not screen coordinates. No input.`, ...rows].join("\n");
         return {content:[{type:"text" as const,text}],details:r,structuredContent:JSON.parse(JSON.stringify({...r,text,outcome:"observed",effect:"not-applied"})) as JsonValue};
       } catch {
-        const text = "Visual discovery refused. Use a current claimed local image or disposable page frame, and a smaller opaque region with margins.";
+        const text = "Visual discovery refused. Check current claimed local image or disposable frame, opaque area with margins, query and installed Windows OCR language.";
         return {content:[{type:"text" as const,text}],details:{},structuredContent:{outcome:"refused",effect:"not-applied",text},isError:true};
       }
     },

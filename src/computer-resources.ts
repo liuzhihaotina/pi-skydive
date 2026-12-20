@@ -14,6 +14,9 @@ import { nativeWriter } from "./auto-draft.ts";
 import { OutputWatches, outputRequest, type OutputReceipt } from "./output-watch.ts";
 import { captureLayout, movesTarget, PixelMatcher, VisualFlow } from "./visual-flow.ts";
 import { detectShapes, visionRequest, type VisionReport } from "./visual-shape.ts";
+import { locateSemantic } from "./visual-semantic.ts";
+import { SemanticPins, parseFind } from "./visual-query.ts";
+import { WindowsInk } from "./vision-ocr.ts";
 import { RegionObserver } from "./visual-memory.ts";
 import type { PageFrame } from "./web-geometry.ts";
 import { checkedName, type ProcessHealth } from "./machine-host.ts";
@@ -389,6 +392,9 @@ export class ComputerResources {
   private readonly flows = new WindowFlows();
   private readonly drafts = new Map<string, AbortController>();
   private readonly outputs = new OutputWatches();
+  private readonly pins = new SemanticPins();
+  private readonly ink = new WindowsInk();
+  private recognizing?: AbortController;
   /** A monitor or relocation flow spends its grounding Read. Events never authorize coordinates or keys. */
   private readonly needsRead = new Set<string>();
   private checkFresh(ref: string) {
@@ -400,6 +406,7 @@ export class ComputerResources {
   cancelFlows(clear = false) {
     this.flowEpoch++; // Invalidate a start still resolving the observation's owner.
     this.local?.cancelPopups();
+    this.recognizing?.abort(); this.pins.clear(); this.ink.close();
     for (const draft of this.drafts.values()) draft.abort();
     return Promise.all([this.flows.cancelAll(clear), this.outputs.cancelAll(clear)]).then(() => {});
   }
@@ -766,6 +773,7 @@ export class ComputerResources {
   }
   /** Forget a window's observations: all of them, or only its DOM snapshots or only its native captures, which a Read of the other kind keeps. */
   private retireWindow(ref: string, kind?: "dom" | "native"): void {
+    this.pins.clear(ref);
     for (const [id, kept] of this.visualFrames) if (kept.window === ref) this.visualFrames.delete(id);
     for (const [id, entry] of this.snapshots) if (entry.target.window_ref === ref && (!kind || observationKind(entry.result) === kind)) this.retire(id);
   }
@@ -1332,18 +1340,19 @@ export class ComputerResources {
     return result;
   }
 
-  /** Read the cached raw pixels only. Candidate boxes are advice, not refs, tokens or new input authority. */
+  /** Only cached raw pixels. A semantic match may supply a single-use constraint, never input authority. */
   async vision(raw: unknown, cwd: string, signal?: AbortSignal): Promise<VisionReport> {
     if (!this.fast) throw new ComputerRequestError("Visual discovery needs the fast trial.");
     const started = performance.now(), epoch = this.flowEpoch, mode = this.getMode();
-    const { observation, within } = visionRequest(raw);
+    const { observation, within, find } = visionRequest(raw);
+    const query = find === undefined ? undefined : parseFind(find);
     const local = this.local;
     if (!local || signal?.aborted) throw new ComputerRequestError("Read a local window first.");
-    let png: Buffer, window: string, valid: () => boolean;
+    let png: Buffer, window: string, source: string, valid: () => boolean;
     if (observation.startsWith("frame:")) {
       const id = observation.slice(6), kept = this.visualFrames.get(id);
       if (!kept) throw new ComputerRequestError("Read the disposable page with page-image first.");
-      window = kept.window; png = kept.png;
+      window = kept.window; png = kept.png; source = observation;
       valid = () => this.visualFrames.get(id) === kept && local.canReadPageFrame(window);
     } else {
       const address = this.address(observation);
@@ -1353,7 +1362,7 @@ export class ComputerResources {
       window = view.target.window_ref;
       const frame = local.windowFrame(window);
       if (!frame || frame.observation_id !== address.ref) throw new ComputerRequestError("No current window image.");
-      png = frame.png;
+      png = frame.png; source = address.ref;
       valid = () => this.grantsAuthority(address) && local.windowFrame(window) === frame && local.holdsObservation(window,address.ref) && local.canReadReceipt(window);
     }
     const { session } = await this.route(cwd, {window_ref:window}, signal);
@@ -1365,10 +1374,25 @@ export class ComputerResources {
     check();
     const frame = await decodeFrame(png);
     check();
-    const candidates = detectShapes(frame, within);
+    const candidates = query ? [] : detectShapes(frame, within);
+    const result = { width:frame.width, height:frame.height, within, candidates };
+    if (query) {
+      if (this.recognizing) throw new ComputerRequestError("An OCR lookup is already active.");
+      this.pins.clear(window);
+      const controller = this.recognizing = new AbortController();
+      const stop = AbortSignal.any([controller.signal, AbortSignal.timeout(8000), ...(signal ? [signal] : [])]);
+      try {
+        const semantic = await locateSemantic(frame, within, query, this.ink.read, stop);
+        if (!await local.visualSourceCurrent(window)) throw new ComputerRequestError("Window lifetime changed during OCR.");
+        stop.throwIfAborted(); check();
+        if (local.canFlowNative(window, true) || local.canReadPageFrame(window))
+          semantic.when = this.pins.issue(window, source, mode, within, query, semantic);
+        return { ...result, semantic, elapsed_ms:Math.round(performance.now()-started) };
+      } finally { this.recognizing = undefined; }
+    }
     if (!await local.visualSourceCurrent(window)) throw new ComputerRequestError("Window lifetime changed during discovery.");
     check();
-    return { width:frame.width, height:frame.height, within, candidates, elapsed_ms:Math.round(performance.now()-started) };
+    return { ...result, elapsed_ms:Math.round(performance.now()-started) };
   }
 
   /** Only a current local observation authorizes its own kind of flow. No backend fallback. */
@@ -1393,7 +1417,9 @@ export class ComputerResources {
         this.needsRead.add(window);
       } else {
         if (request.visual.steps.some(s => s.action === "space")) throw new ComputerRequestError("Page visual flows take wait and click only.");
-        const matcher = await PixelMatcher.prepare(kept.png, kept.frame, request.visual);
+        const rule = request.visual.steps[0].when;
+        const pin = rule?.match === "semantic" ? this.pins.take(window, request.observation, mode, rule) : undefined;
+        const matcher = await PixelMatcher.prepare(kept.png, kept.frame, request.visual, pin);
         matcher.remember(origin);
         check(); this.checkFresh(window);
         id = this.flows.start(window, origin, request.pixelPlan, (tick, stop) => session.visualPageTick(window, mode, stop, { matcher, tick }), signal, "page-visual");
@@ -1429,7 +1455,9 @@ export class ComputerResources {
     } else if ("visual" in request) {
       if (browser || !snapshot.displayedImage || !session.canFlowNative(window, true))
         throw new ComputerRequestError("Visual flows need an explicit image Read of a session-opened local Windows app.");
-      const visual = await VisualFlow.prepare(snapshot.result, session.windowTarget(window)!, session.windowFrame(window), request.visual);
+      const rule = request.visual.steps[0].when;
+      const pin = rule?.match === "semantic" ? this.pins.take(window, address.ref, mode, rule) : undefined;
+      const visual = await VisualFlow.prepare(snapshot.result, session.windowTarget(window)!, session.windowFrame(window), request.visual, pin);
       // The original frame may have been spent while decoding it.
       if (epoch !== this.flowEpoch || mode !== this.getMode() || !this.grantsAuthority(address) || !session.canFlowNative(window, true))
         throw new ComputerRequestError("Visual observation or permission expired. Read again.");

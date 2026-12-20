@@ -214,7 +214,7 @@ The CPU matcher tries integer translations, not resizing, semantic identificatio
 
 #### Find and reacquire a drawn surface (fast trial)
 
-Use `computer_vision` only when no reliable control identity exists. It inspects **cached raw pixels**, not a new screen capture, UI tree, page text, OCR service or model. It reports candidate rectangles, estimated fill and mark coverage, not names, meaning, clickability or authorization. Start from an explicit `image` observation of a claimed local Windows window or `frame:<id>` from `page-image` of a local disposable browser. The search must be opaque, inside the image, 24–2048 pixels per side and at most 1,048,576 pixels in total. Allow a margin of at least two pixels around each surface. Complex or crowded images can be rejected. Example for the temporary chart only:
+Use `computer_vision` only when no reliable control identity exists. Without `find`, it inspects **cached raw pixels**, not a new screen capture, UI tree, page text, OCR service or model. It reports candidate rectangles, estimated fill and mark coverage, not names, meaning, clickability or authorization. Start from an explicit `image` observation of a claimed local Windows window or `frame:<id>` from `page-image` of a local disposable browser. The search must be opaque, inside the image, 24–2048 pixels per side and at most 1,048,576 pixels in total. Allow a margin of at least two pixels around each surface. Complex or crowded images can be rejected. Example for the temporary chart only:
 
 ```json
 {"observation":"computer:local/o2ab","within":{"x":12,"y":80,"width":736,"height":220}}
@@ -234,6 +234,36 @@ For a single, independently authorized non-sensitive click, put this rule in `wh
 
 - **Omit `active`** on the web and for background operation. On Windows the optional `active:true` requests real foreground pointer input, only when explicitly authorized, in one `run` lasting at most five seconds. Only a session-opened, claimed, already active local window with stable keyboard focus and a current native capture can qualify. The controller never focuses another window to make it qualify. A last-input epoch change before dispatch, a held modifier, popup or missing focus proof stops input. Do not use it to retry a background action. Never use it for messaging, installation, credential, permission, payment, deletion, overwrite or other sensitive decisions.
 - The CPU detector uses bounded connected regions, a filled rim and a contrast-normalized 24×24 internal mark. It targets opaque, nearly flat 20–256 pixel surfaces with a uniform 3×3 centre. It admits moderate uniform rescaling (0.7–1.5×), small tint variations and translation within the specified region. Duplicate or near-tied marks stop the plan. A raw target patch must stay identical for the required frames and a fresh final check, with the same 250 ms admission budget as relocation. No optical flow, semantic interpretation or trajectory prediction. Similarity cannot prove identity or exclude a race after the last frame. For pure translations of detailed icons, the older `same` search may work better.
+
+#### Printed labels, magnifiers and relative positions (local Windows fast trial)
+
+The optional `find` argument to `computer_vision` runs two local Windows.Media.Ocr passes on a small contact sheet of candidate surfaces from the already observed image. No network OCR or new screenshot. It needs an installed `zh-Hans-CN` or `en-US` recognizer, depending on the query. The image must be a current `image` Read of a claimed local Windows window or the `frame:<id>` from a local disposable `page-image`. Choose the full intended panel as `within`, leaving at least two pixels around the controls. **The tool does not discover the boundary of a real dialog.** Do not search sensitive UI.
+
+```json
+{"observation":"computer:local/o2ab","within":{"x":12,"y":80,"width":736,"height":220},"find":"搜索框右边的放大镜"}
+```
+
+```json
+{"observation":"computer:local/o2ab","within":{"x":12,"y":80,"width":736,"height":220},"find":"弹窗底部的取消按钮"}
+```
+
+These are constrained descriptions, not arbitrary natural language. Prefer a structured `find` for other relationships:
+
+- `{"text":"Cancel","zone":"bottom"}` matches the entire visible label. Zones are `top`, `bottom`, `left`, `right`; use the centre of each candidate against the outer thirds of `within`.
+- `{"icon":"magnifier","relative":{"text":"Search","side":"right","max_gap_px":160}}` requires a unique printed reference and a ring with a lower-right handle. An ordinary circle does not qualify. The label denotes a visible surface, not a guarantee that it accepts typing.
+- `{"text":"Cancel","relative":{"text":"Apply","side":"right"}}` searches beside another exact label. `side` may be `left`, `right`, `above` or `below`. Require non-overlap on that axis, at least 70% alignment on the other and at most the specified edge gap (default 160, maximum 320 image pixels). Do not break ties by distance. Matching is case-sensitive, with NFC and Han word-spacing normalization only. The OCR passes use different sizes, not independent engines.
+
+`semantic.verdict` is `unique`, `ambiguous`, `missing` or `uncertain`. No word list, unrelated labels or full image are returned. A low-risk, unique result on an eligible session-owned surface may include `semantic.when`. The recognition and any ticket are **not authorization**. Always judge the intended action independently; never approve permissions, installation, login, sending, deletion, overwriting or payment. There is no general confirmation verb. If the visual action is explicitly authorized and no better structured action exists, pass the returned object **unchanged** to a single `computer_flow` `run` in the same turn, with the very same observation, a separate fixed textured anchor and a separate fixed colour result outside the entire scope. Example for an already authorized temporary foreground chart in Codemode only:
+
+```js
+const seen = await tools.computer_vision({observation, within, find: "弹窗底部的取消按钮"});
+if (seen.semantic?.verdict !== "unique" || !seen.semantic.when) throw Error("Stop: no unique target");
+const done = await tools.computer_flow({action:"run", observation, timeout_ms:4000,
+  visual:{active:true, anchor, steps:[{action:"click",when:seen.semantic.when,expect:resultLamp}]}});
+if (done.outcome !== "verified") throw Error("Inspect without retrying");
+```
+
+Never set `active` on browser pages. The ordinary Windows foreground, ownership and human-stop restrictions apply. A ticket expires in 30 s and is bound to the source, mode, scope and point. The whole scoped area must remain byte-identical on successive samples **and** the final fresh frame. Do not use with moving labels, blinking carets in the region or animations. Any change or ambiguity requires a new read and decision, never a coordinate fallback. Verification only confirms the requested pixels, not that the application's data changed.
 
 #### Read-only background event memory
 
