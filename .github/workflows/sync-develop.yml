@@ -15,7 +15,7 @@ concurrency:
 
 jobs:
   sync:
-    if: github.ref == 'refs/heads/main'
+    if: github.repository == 'alexshpunt/pi-agent-computer-use' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     steps:
       - name: Get short-lived repository credentials
