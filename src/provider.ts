@@ -184,7 +184,11 @@ export function presentComputerResult(result: ComputerResult, full = false, comp
     else if (d.changes?.reason) lines.push(d.changes.reason);
     // An aria Read shows the tree as Playwright does; refs are this observation's hints.
     if (d.aria !== undefined) lines.push("Playwright aria snapshot; [ref=…] values are this observation's hints. Act with a target such as getByRole('button', { name: 'Save' }) on the window address, or a hint on this observation.", d.aria);
-    else if (!d.changes?.diff) for (const e of d.ui.elements) lines.push(`${e.hint} | ${label(e.role)} | ${label(e.name)} | ${label(e.value)} | enabled=${e.enabled} | image_bounds=${JSON.stringify(e.bounds.window_image ?? null)}`);
+    else if (!d.changes?.diff) for (const e of d.ui.elements) {
+      const id = compact && !e.password && e.automation_id && !/^\d+$/.test(e.automation_id) && e.automation_id.length <= 256
+        ? ` | test_id=${JSON.stringify(e.automation_id)}` : "";
+      lines.push(`${e.hint} | ${label(e.role)} | ${label(e.name)} | ${e.password ? "" : label(e.value)} | enabled=${e.enabled} | image_bounds=${JSON.stringify(e.bounds.window_image ?? null)}${id}`);
+    }
   } else if (d.status === "listed") {
     if (state.remote_session === true) lines.push(`These displays belong to a Remote Desktop session: ${REMOTE_DESKTOP_DISPLAY}`);
     for (const kind of ["windows", "apps", "displays"] as const) {
@@ -419,7 +423,7 @@ export async function readComputer(resources: ComputerResources, source: string,
   const paged = request.offset !== undefined || request.limit !== undefined;
   // The agent sees this run's short addresses; the long ones stay in structured details.
   // Explicit views, stored observations and paging remain lossless within the normal output limits.
-  const compact = resources.fast && address.kind === "window" && !request.views?.length && !paged;
+  const compact = resources.fast && address.kind === "window" && (!request.views?.length || !!result?.details.ui) && !paged;
   let body = resources.shorten(result ? presentComputerResult(result, paged, compact) : resources.descriptor(address));
   const lines = body.split("\n"), offset = request.offset ?? 1;
   const start = offset < 0 ? Math.max(0, lines.length + offset) : Math.max(0, offset - 1);

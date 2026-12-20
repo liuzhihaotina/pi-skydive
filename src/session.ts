@@ -20,7 +20,8 @@ import { screenRect, elementRegion, windowImageMapping, windowRegion, nativeClic
 import { observationSource, sourceIdentity, type ObservationSource, type SourceIdentity, type NativePlatform } from "./observation-source.ts";
 import { actionCapability, type ActionCapability } from "./action-capability.ts";
 import { browserAttempt, nativeAttempt, type ActionAttempt } from "./action-attempt.ts";
-import type { FlowReply, FlowTick } from "./browser-flow.ts";
+import type { FlowReply, FlowTick } from "./window-flow.ts";
+import type { NativeFlow } from "./native-flow.ts";
 import { DEFAULT_MAX_LONG_EDGE, FULL_RESOLUTION, nativeImageCap, type CuaVisionSettings } from "./cua-image-settings.ts";
 import { REMOTE_DESKTOP_DISPLAY, type DisplayMode } from "./display-mode.ts";
 import { WEBVIEW2_DEBUGGING, type MachineHost, type ProcessHealth, type TextLine } from "./machine-host.ts";
@@ -114,6 +115,8 @@ export interface Driver {
   connectDesktopActivity?(signal?: AbortSignal): Promise<boolean>;
   call(name: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<DriverResult>;
   identity(target: WindowTarget, create: boolean, signal?: AbortSignal): Promise<string | undefined>;
+  /** A guarded lifetime check for the one enabled, visible top-level window of a local app. */
+  flowWindowReady?(target: WindowTarget, identity: string): Promise<boolean>;
   /**
    * A second driver process on the same desktop for captures that run while this one acts: a driver answers one call
    * at a time, so a capture sent during a long drag would wait for its end. Absent where only one connection exists.
@@ -1534,7 +1537,7 @@ export class ComputerSession {
           output: { width: state.width, height: state.height, bytes: bytes.length, mimeType: image.mimeType, hash: createHash("sha256").update(bytes).digest("hex") }, input: "none" } }, images);
     } catch { return this.result("refused", "Window detail failed; pixels and diagnostics withheld. Observe again."); }
   }
-  private async capture(entry: WindowEntry, signal?: AbortSignal, query?: string, options: UiCaptureOptions = {}, quiet = false, deferPresentation = false): Promise<ComputerResult> {
+  private async capture(entry: WindowEntry, signal?: AbortSignal, query?: string, options: UiCaptureOptions = {}, quiet = false, deferPresentation = false, walkBudget = 5000): Promise<ComputerResult> {
     validateUiCapture(options);
     // A native capture keeps the page's DOM snapshot: reading changes nothing, so both stay current until input.
     entry.windowState = undefined;
@@ -1550,7 +1553,7 @@ export class ComputerSession {
       ...(options.scale !== undefined ? { scale: options.scale } : {}), ...(options.hints !== undefined ? { hints: options.hints } : {}), ...(options.guides ? { guides: options.guides } : {}) });
     const native = await this.driver.call("get_window_state", {
       ...entry.target,
-      ...(hasUi ? { max_elements: options.max_elements ?? 200, max_depth: options.max_depth ?? 15, timeout_ms: 5000, ...(query ? { query } : {}) }
+      ...(hasUi ? { max_elements: options.max_elements ?? 200, max_depth: options.max_depth ?? 15, timeout_ms: walkBudget, ...(query ? { query } : {}) }
         : { include_accessibility_tree: false }),
       ...(hasImage ? { max_image_dimension: nativeImageCap(settings) } : { include_screenshot: false }),
     }, signal);
@@ -1815,6 +1818,46 @@ export class ComputerSession {
       const result = await this.webFailure(entry, failure, true, signal, label, typedText);
       return { ...result, details: { ...result.details, ...evidence(result.details.status === "unknown" ? "unknown" : "refused") } };
     }
+  }
+
+  /** Only this session's claimed, launched Windows applications, even when desktop-wide mode is on. */
+  canFlowNative(ref: string): boolean {
+    const entry = this.entries.get(ref);
+    return !!entry?.owned && !entry.web && !entry.pendingApproval && this.platform === "windows" && !this.driver.sourceDomain &&
+      !this.scope.launchedOnly && !this.driver.inputStopped && this.inputAllowed(entry) && this.launched.has(entry.target.pid) &&
+      !!this.driver.windowClaims && this.claims.has(entry.target.window_id) && !!this.driver.semanticActions && !!this.driver.flowWindowReady;
+  }
+
+  /** Each sample and its possible semantic dispatch share one queue slot. No background task keeps an
+   * old UI token or grants the caller the private samples. Read-only calls drain on cancellation. */
+  nativeFlowTick(ref: string, first: string | undefined, flow: NativeFlow, mode: ComputerMode, tick: FlowTick, signal: AbortSignal): Promise<FlowReply> {
+    const deadline = performance.now() + tick.budget;
+    return this.queue<FlowReply>(async () => {
+      const entry = this.entries.get(ref);
+      const admitted = () => !signal.aborted && performance.now() < deadline && mode === this.getMode() && this.canFlowNative(ref);
+      if (!entry || !admitted() || entry.observation?.id !== first || entry.observation?.pixelsOnly || entry.dom)
+        return { state: "stop", reason: "Window permission, identity or observation changed." };
+      try {
+        // capture checks the native lifetime both before and after the UI walk. Don't interrupt the shared
+        // identity peer: cancellation stops the scheduler and any subsequent input, not a read already sent.
+        const sample = await this.capture(entry, undefined, undefined, { granularity: "ui" }, true, false,
+          Math.max(1, Math.min(5000, Math.floor(deadline - performance.now()))));
+        if (!admitted() || sample.details.status !== "observed") return { state: "stop", reason: "No current authorized UI sample." };
+        if (!await this.driver.flowWindowReady?.(entry.target, entry.identity) || !admitted())
+          return { state: "stop", reason: "Window hidden, changed, closed or another window appeared." };
+        const next = flow.sample(sample, tick);
+        if (!("action" in next)) return next;
+        if (!admitted()) return { state: "stop", reason: "Stopped before dispatch." };
+        const result = await this.actionWork(next.action, signal, admitted)();
+        const attempt = result.details.action_attempts?.[0];
+        if (result.details.status === "refused") return { state: "stop", attempt, reason: "UI Automation refused the requested operation." };
+        if (result.details.status !== "delivered" || !admitted() || attempt?.observed_route !== "native_uia")
+          return { state: "unknown", attempt, reason: "Native input may have reached the control." };
+        return { state: "sent", attempt };
+      } finally {
+        entry.observation = undefined; entry.detail = undefined; entry.windowState = undefined;
+      }
+    });
   }
 
   /** Recheck lifetime, ownership and permission on every tick. Only the first probe spends a DOM observation. */
@@ -2404,7 +2447,11 @@ export class ComputerSession {
   }
   /** Consume one overview for a complete action or bounded sequence. Never replay a completed prefix. */
   act(action: Action, signal?: AbortSignal): Promise<ComputerResult> {
-    return this.queue(async () => {
+    return this.queue(this.actionWork(action, signal));
+  }
+  /** The usual admission and receipt path, also runnable from a flow that already holds the session queue. */
+  private actionWork(action: Action, signal?: AbortSignal, flowAllowed?: () => boolean): () => Promise<ComputerResult> {
+    return async () => {
       if (signal?.aborted) return this.result("refused", "Cancelled before action dispatch.");
       const moved = await this.refreshZone(signal);
       if (moved) return this.result("refused", `${moved} Earlier observations are retired: Read the window again. No input was dispatched.`);
@@ -2500,7 +2547,7 @@ export class ComputerSession {
             if (!this.inputAllowed(entry)) return finish(this.denied(entry.ref), "Permission revoked before the next dispatch.");
             if (batch && performance.now() - started >= SEQUENCE_ELAPSED_MS) return finish(this.result("refused", "Sequence time budget reached."), `${SEQUENCE_ELAPSED_MS / 60000} min elapsed budget reached; no more steps dispatched.`);
             if (step.wait_ms) await delay(step.wait_ms, undefined, { signal });
-            const current = await this.current(entry.ref, signal);
+            const current = await this.current(entry.ref, flowAllowed ? undefined : signal);
             if (!this.inputAllowed(entry)) return finish(this.denied(entry.ref), "Permission revoked before dispatch.");
             if (!current) return finish(this.result("refused", "Window closed or its native handle was reused. Discover again."), "Window lifetime changed.");
             if (signal?.aborted) return finish(this.result("refused", "Cancelled."), "Cancelled before dispatch.");
@@ -2519,6 +2566,8 @@ export class ComputerSession {
             let highlight = await notifyWindowObserver(this.observer, entry.target, entry.identity, observed.bounds, signal, mark, undefined, activityAction, undefined, typedText);
             if (signal?.aborted) return finish(this.result("refused", "Cancelled during action mark; input was not dispatched."), "Cancelled during action mark.");
             if (!this.inputAllowed(entry)) return finish(this.denied(entry.ref), "Permission revoked during action mark.");
+            if (flowAllowed && (!flowAllowed() || !await this.driver.flowWindowReady?.(entry.target, entry.identity) || !flowAllowed()))
+              return finish(this.result("refused", "Window or permission changed during flow admission."), "Flow stopped before dispatch.");
             if (batch && performance.now() - started >= SEQUENCE_ELAPSED_MS) return finish(this.result("refused", "Sequence time budget reached."), `${SEQUENCE_ELAPSED_MS / 60000} min elapsed budget reached during admission; no more steps dispatched.`);
             // Input may change the page, so the window's DOM snapshot retires with its native capture.
             entry.observation = undefined; entry.detail = undefined; entry.dom = undefined;
@@ -2533,8 +2582,9 @@ export class ComputerSession {
               requested_wait_ms: step.wait_ms ?? 0, dispatch_ms: performance.now() - started, status: "unknown" };
             trace.steps.push(row); trace.attempted++; inFlight = true;
             // A sequence stops between steps: its current step finishes and releases its own keys and buttons,
-            // and the driver connection survives the cancellation. A single action stays cancellable in flight.
-            const nativeSignal = batch ? undefined : signal;
+            // and the driver connection survives the cancellation. A native flow also lets a dispatched UIA
+            // request drain; its scheduler reports uncertainty on cancellation and never sends the next step.
+            const nativeSignal = batch || flowAllowed ? undefined : signal;
             const yoloDispatch = this.getMode() === "yolo";
             this.nativeInputsInFlight++;
             let native: DriverResult;
@@ -2638,7 +2688,7 @@ export class ComputerSession {
           return finish(await this.failed(error, inFlight), inFlight ? "Transport/dispatch failed; current step is uncertain." : "Stopped before next dispatch.");
         }
       });
-    });
+    };
   }
 
   /**

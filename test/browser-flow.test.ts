@@ -1,5 +1,5 @@
 import { describe, expect, test, vi } from "vitest";
-import { BrowserFlows, flowRequest, type FlowReply, type FlowTick, type FlowWorker } from "../src/browser-flow.ts";
+import { WindowFlows, flowRequest, type FlowReply, type FlowTick, type FlowWorker } from "../src/window-flow.ts";
 import { ComputerResources, requireComputerAddress as at } from "../src/computer-resources.ts";
 import { ComputerSession, type Driver } from "../src/session.ts";
 import { registerComputerTools } from "../src/computer-tools.ts";
@@ -48,7 +48,7 @@ describe("bounded local browser flows", () => {
   });
 
   test("an asynchronous wait does not monopolize unrelated windows, and status is a copy", async () => {
-    const jobs = new BrowserFlows();
+    const jobs = new WindowFlows();
     const pending = deferred<FlowReply>();
     const a = jobs.start("w1", "rev", plan(), () => pending.promise);
     const running = await jobs.control(a, "status");
@@ -66,7 +66,7 @@ describe("bounded local browser flows", () => {
   });
 
   test("wait requires consecutive matches, not just a satisfied last sample at timeout", async () => {
-    const jobs = new BrowserFlows();
+    const jobs = new WindowFlows();
     const states = ["matched", "pending", "matched", "matched"] as const;
     let i = 0;
     const id = jobs.start("w", "rev", plan({ steps: [{ action: "wait", expect: expectResult }], stable: 2 }), async tick => {
@@ -78,7 +78,7 @@ describe("bounded local browser flows", () => {
   });
 
   test("a step sent once is never repeated when its effect is delayed or uncertain", async () => {
-    const jobs = new BrowserFlows();
+    const jobs = new WindowFlows();
     let sends = 0, probes = 0;
     const id = jobs.start("w", "rev", plan(), async tick => {
       if (tick.phase === "send") { sends++; return { state: "sent" }; }
@@ -92,7 +92,7 @@ describe("bounded local browser flows", () => {
   });
 
   test("cancelling an in-flight send is unknown, not a clean refusal", async () => {
-    const jobs = new BrowserFlows(), dispatched = deferred<void>();
+    const jobs = new WindowFlows(), dispatched = deferred<void>();
     const id = jobs.start("w", "rev", plan(), async tick => {
       if (tick.phase === "send") { dispatched.resolve(); return new Promise<FlowReply>(() => {}); }
       return { state: "matched" };
@@ -184,7 +184,7 @@ test("cancelling during identity admission drains the identity check, not the wi
   vi.mocked(f.driver.identity).mockImplementationOnce(async (_w, _create, signal) => { entered.resolve(signal); return check.promise; });
   const started = await f.r.flow({ ...search, action: "start", observation: f.observation }, cwd);
   expect(await entered.promise).toBeUndefined();
-  await expect(f.read()).rejects.toThrow(/running a browser flow/);
+  await expect(f.read()).rejects.toThrow(/running a window flow/);
   await f.r.endDesktopActivity("local");
   expect((await f.r.flow({ action: "status", id: started.id }, cwd)).outcome).toBe("cancelled");
   check.resolve("life");

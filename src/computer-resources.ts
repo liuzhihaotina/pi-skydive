@@ -6,7 +6,8 @@ import { WATCH_DEFAULTS } from "./watch.ts";
 import type { PixelBox } from "./pixel-diff.ts";
 import { ShortAddresses, SHORT_REFERENCE } from "./short-addresses.ts";
 import { parseComputerViews } from "./computer-views.ts";
-import { BrowserFlows, flowRequest, type FlowReceipt } from "./browser-flow.ts";
+import { WindowFlows, flowRequest, type FlowReceipt } from "./window-flow.ts";
+import { NativeFlow } from "./native-flow.ts";
 import { checkedName, type ProcessHealth } from "./machine-host.ts";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { execFile } from "node:child_process";
@@ -377,7 +378,7 @@ export class ComputerResources {
   private readonly sandboxes = new Map<string, OpenedSandbox>();
   private readonly sandboxWork = new Map<string, { summary: string; startedAt: number }>();
 
-  private readonly flows = new BrowserFlows();
+  private readonly flows = new WindowFlows();
   private flowEpoch = 0;
   cancelFlows(clear = false) {
     this.flowEpoch++; // Invalidate a start still resolving the observation's owner.
@@ -566,7 +567,7 @@ export class ComputerResources {
   /** The owner of a window, or of one machine's display. */
   private async route(cwd: string, target: ObservationTarget, signal?: AbortSignal): Promise<Owner> {
     if (target.window_ref !== undefined) {
-      if (this.flows.busy(target.window_ref)) throw new ComputerRequestError("This window is running a browser flow. Wait or cancel it before using the window.");
+      if (this.flows.busy(target.window_ref)) throw new ComputerRequestError("This window is running a window flow. Wait or cancel it before using the window.");
       return this.owner(cwd, session => session.hasWindow(target.window_ref), "Unknown or closed window reference. Search computer:machine/<name>/windows again.");
     }
     // That machine's session refuses a display reference it did not list, after its own mode check, without native work.
@@ -1237,28 +1238,31 @@ export class ComputerResources {
     const result = management ? await session.manageWindow(window, id, management, signal) : await session.restoreWindow(window, id, signal);
     return this.stamp(place, ComputerResources.watched(result, session.markWatches(window, String(action), started, performance.now())));
   }
-  /** Only a live DOM observation from this local session can start a bounded same-page flow. */
+  /** Only the latest local page or native UI observation can authorize a flow. No backend fallback. */
   async flow(raw: unknown, cwd: string, signal?: AbortSignal): Promise<FlowReceipt> {
-    if (!this.fast) throw new ComputerRequestError("Browser flows need the fast trial.");
+    if (!this.fast) throw new ComputerRequestError("Window flows need the fast trial.");
     const request = flowRequest(raw);
     if ("id" in request) return this.flows.control(request.id, request.action, signal);
     const address = this.address(request.observation);
-    if (address.kind !== "observation" || address.hint) throw new ComputerRequestError("Give a current page observation, not a window or ref.");
+    if (address.kind !== "observation" || address.hint) throw new ComputerRequestError("Give a current observation, not a window or ref.");
     const snapshot = this.snapshot(address.ref), window = snapshot.target.window_ref;
-    const revision = snapshot.result.details.dom?.flowRevision;
-    if (!window || !revision || this.remoteWindow(window)) throw new ComputerRequestError("Read the current page of a local disposable browser first.");
+    if (!window || this.remoteWindow(window)) throw new ComputerRequestError("Flows require a local session-opened window.");
     const epoch = this.flowEpoch;
     const { session } = await this.route(cwd, snapshot.target, signal);
     if (epoch !== this.flowEpoch) throw new ComputerRequestError("Cancelled before starting the flow.");
-    if (session !== this.local || !session.isBrowserWindow(window) || !this.grantsAuthority(address))
-      throw new ComputerRequestError("Stale browser observation. Read again.");
+    if (session !== this.local || !this.grantsAuthority(address)) throw new ComputerRequestError("Stale observation. Read again.");
+    const browser = session.isBrowserWindow(window);
+    const revision = browser ? snapshot.result.details.dom?.flowRevision : address.ref;
+    if (!revision) throw new ComputerRequestError("Read the current page of a local disposable browser first.");
+    if (!browser && !session.canFlowNative(window)) throw new ComputerRequestError("Native flows require a session-opened, claimed Windows application with UI Automation.");
+    const native = browser ? undefined : new NativeFlow(snapshot.result, session.windowTarget(window)!, request.plan);
     const mode = this.getMode();
     let initial: string | undefined = address.ref;
     const id = this.flows.start(window, revision, request.plan, (tick, stop) => {
       if (mode !== this.getMode()) return Promise.resolve({ state: "stop", reason: "Computer mode changed." });
       const first = initial; initial = undefined;
-      return session.flowTick(window, first, tick, stop);
-    }, signal);
+      return native ? session.nativeFlowTick(window, first, native, mode, tick, stop) : session.flowTick(window, first, tick, stop);
+    }, signal, browser ? "browser" : "native");
     this.retireWindow(window);
     return this.flows.control(id, request.action === "start" ? "status" : "wait", signal);
   }

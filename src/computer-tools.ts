@@ -1,7 +1,7 @@
 import type { JsonValue } from "@earendil-works/pi-ai";
 import { Type, type Static } from "typebox";
 import { StringEnum } from "./string-enum.ts";
-import { flowParameters } from "./browser-flow.ts";
+import { flowParameters } from "./window-flow.ts";
 import { actionDeliveryModes, actionOutcomes, actionRoutes } from "./action-attempt.ts";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { ComputerRequestError, LOCAL_MACHINE, refKind, type ComputerResources, type InputPlan, type InputPoint } from "./computer-resources.ts";
@@ -703,8 +703,8 @@ export function registerComputerTools(pi: ExtensionAPI, resources: ComputerResou
   const aimed = (args: Record<string, unknown>) => args.target !== undefined ? String(args.target) : args.x !== undefined ? `${args.x},${args.y}` : "";
   const inputAnnotations = { readOnlyHint: false, destructiveHint: true, openWorldHint: true };
   if (resources.fast) pi.registerTool({
-    ...common, name: "computer_flow", label: "Browser flow", annotations: inputAnnotations,
-    description: "Run a bounded, verified plan on the same page of a local disposable browser. Use run for one receipt, or start then wait by id while doing independent work. Each input is sent at most once. Use only authorized low-risk actions. Stop and inspect on any incomplete result; never replay a prefix.",
+    ...common, name: "computer_flow", label: "Window flow", annotations: inputAnnotations,
+    description: "Run a short, verified plan on one local session-opened Windows app (strict UI Automation only) or one disposable browser page. Use run for one receipt, or start then wait by id while doing independent work. Each input is sent at most once. Only authorized low-risk actions. Stop on incomplete results; never replay a prefix.",
     parameters: flowParameters,
     async execute(_id, params, signal, _update, ctx) {
       try {
@@ -712,14 +712,14 @@ export function registerComputerTools(pi: ExtensionAPI, resources: ComputerResou
         const running = r.outcome === "running", verified = r.outcome === "verified";
         const effect = verified ? "applied" : running || r.action_attempts.some(a => a.outcome !== "refused") ? "unknown" : "not-applied";
         const prefix = r.action_attempts.map(a => `${a.step + 1}:${a.operation}=${a.outcome}`).join(", ");
-        const text = `Browser flow ${r.id}: ${r.outcome}, ${r.verified_steps}/${r.total} steps verified, ${r.samples} samples in ${r.elapsed_ms} ms. ` +
+        const text = `${r.backend === "native" ? "Windows" : "Browser"} flow ${r.id}: ${r.outcome}, ${r.verified_steps}/${r.total} steps verified, ${r.samples} samples in ${r.elapsed_ms} ms. ` +
           (prefix ? `Dispatch: ${prefix}. ` : "") +
           (running ? `Phase: ${r.phase}. Use computer_flow wait or cancel with this id.` : verified ? "The requested conditions held. Read again before new input."
-            : `${r.reason ?? "Stopped."} Read the page before deciding. Never replay the prefix.`);
+            : `${r.reason ?? "Stopped."} Read the window before deciding. Never replay the prefix.`);
         return { content: [{ type: "text" as const, text }], details: r,
           structuredContent: JSON.parse(JSON.stringify({ ...r, effect, text })) as JsonValue, ...(!running && !verified ? { isError: true } : {}) };
       } catch (error) {
-        const text = error instanceof Error ? error.message : "Invalid browser flow request.";
+        const text = error instanceof Error ? error.message : "Invalid window flow request.";
         return { content: [{ type: "text" as const, text }], details: {}, isError: true,
           structuredContent: { outcome: "refused", effect: "not-applied", text } };
       }

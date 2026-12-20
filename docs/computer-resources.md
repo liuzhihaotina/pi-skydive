@@ -110,6 +110,26 @@ Use `tool_search` for `computer_flow`. Give `run` the latest page observation ad
 - `start` returns a flow id immediately. Do independent work on another resource, then `wait` with that `id` in the same turn. `status` reads progress; `cancel` stops further steps. Do not poll from the model. The target window is reserved until the flow ends. Up to four flows can run on separate windows. Default total deadline 5 s (maximum 30 s); default interval 60 ms plus sample time; `stable` requests 1–5 consecutive matches.
 - `verified` means the specified conditions held, not proof of any other effect. The receipt distinguishes delivered inputs from verified steps. For `stopped`, `cancelled`, `timed_out`, `unknown` or lost transport, read the window again before deciding. Input in flight may finish. Never replay the prefix. The starting observation is spent. A dialog, changed document, new tab or ambiguous target needs a fresh decision. Ending the activity, settling the agent, closing the session and a human stop cancel remaining steps.
 
+### Windows UI Automation flows (fast trial only)
+
+Use the same `computer_flow` tool on the latest `ui` or `full` observation of a native Windows app **opened and claimed by this session** on the local machine. The backend follows the observation; no tool argument can switch it. Existing personal windows, remote machines, browser chrome and image-only observations are not supported. A complete UI tree and one visible, enabled, non-minimized app window on the current desktop are required. Use only known low-risk steps. No login, messaging, deletion, purchases or sensitive data.
+
+- Use `fill` on a visible, writable `Edit` that supports UIA SetValue, `click` on a visible `Button` supporting Invoke, and `wait` for a condition. Inputs must be identifiable on the starting observation, but buttons may still be disabled. `test_id` is the control's AutomationId. No Enter, coordinates, physical input or fallback. Wait for a unique target rather than guessing between duplicates.
+- Each sample is a new UI-only walk. Only a readiness hint may carry forward; a fresh check of all conditions and the exact control is required at dispatch. Never treat a semantic delivery receipt as proof of an app effect. A changed title, desktop, window geometry, target, ambiguous match or another visible window of the same process stops further input. On interruption check `verified_steps` and `action_attempts` and Read again. Do not repeat an uncertain action.
+
+Example for the disposable `FlowWindow` fixture (replace the observation address):
+
+```json
+{
+  "action": "run", "observation": "computer:local/o2ab",
+  "steps": [
+    {"action":"fill", "target":{"role":"textbox","name":"Query"}, "text":"demo"},
+    {"action":"click", "target":{"role":"button","name":"Search"}, "when":{"target":{"test_id":"QueryField"},"value":"demo"}, "expect":{"target":{"test_id":"Result"},"value":"Found demo"}},
+    {"action":"click", "target":{"role":"button","name":"Pick result"}, "expect":{"target":{"test_id":"Result"},"value":"Selected demo"}}
+  ]
+}
+```
+
 ## Work apart from the human's desktop
 
 - Windows Sandbox — its own focus, pointer, windows and clipboard; starts in 15–20 s, and the human's Windows session must be active. Networking is enabled. The guest has no Notepad.

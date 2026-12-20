@@ -14,7 +14,7 @@ import { ATTACH_APPROVAL_MS, parseBrowserCommandLine } from "./browser-command-l
 import { AgentProfileInUseError, lockAgentProfile } from "./agent-profile-lock.ts";
 import type { WebAction, WebDownload, WebEvaluation, WebLaunchOptions, WebLogEntry, WebSnapshotOptions, WebTab, WebTarget, WebTimelineEvent } from "./web-browser.ts";
 import type { ConditionResult, UiCondition } from "./ui-conditions.ts";
-import type { FlowReply, FlowTick } from "./browser-flow.ts";
+import type { FlowReply, FlowTick } from "./window-flow.ts";
 import { ariaTreeFromYaml, matchesAriaTemplate } from "./aria-match.ts";
 import { elementRect, framePoint, matchesViewport, pageImageSize, type CssBox, type Derive, type PageFrame, type PageGeometry } from "./web-geometry.ts";
 

@@ -4,7 +4,7 @@ import { isDeepStrictEqual } from "node:util";
 import { Type, type Static } from "typebox";
 import { Value } from "typebox/value";
 import { StringEnum } from "./string-enum.ts";
-import { browserAttempt, type ActionAttempt } from "./action-attempt.ts";
+import { browserAttempt, nativeAttempt, type ActionAttempt } from "./action-attempt.ts";
 import { validateWait, type UiCondition } from "./ui-conditions.ts";
 import { validateWebAction, type WebAction } from "./web-browser.ts";
 
@@ -12,16 +12,16 @@ import { validateWebAction, type WebAction } from "./web-browser.ts";
 const name = Type.String({ minLength: 1, maxLength: 256 });
 const target = Type.Object({ role: Type.Optional(name), name: Type.Optional(name), label: Type.Optional(name),
   placeholder: Type.Optional(name), test_id: Type.Optional(name) }, { additionalProperties: false,
-  description: "One exact main-page control by role + name, label, placeholder or test_id. No refs or CSS." });
+  description: "One exact control by role + name, label or test_id (AutomationId on Windows); placeholder is browser only. No refs or CSS." });
 const condition = Type.Object({ target, is: Type.Optional(StringEnum(["visible", "hidden", "enabled", "disabled", "checked", "unchecked", "focused", "exists", "absent"] as const)),
   value: Type.Optional(Type.String({ maxLength: 512 })), contains: Type.Optional(Type.String({ minLength: 1, maxLength: 512 })) },
   { additionalProperties: false, description: "One check: is, exact value, or contains. Use a specific expected result, not generic page activity." });
 const step = Type.Object({ action: StringEnum(["wait", "fill", "enter", "click"] as const), target: Type.Optional(target),
   text: Type.Optional(Type.String({ minLength: 1, maxLength: 512 })), when: Type.Optional(condition), expect: Type.Optional(condition) },
-  { additionalProperties: false, description: "wait needs expect. fill needs target and text; verifies the value automatically. enter/click need target and expect. Optional when gates input. No navigation or sensitive actions." });
+  { additionalProperties: false, description: "wait needs expect. fill needs target and text; verifies the value automatically. enter/click need target and expect. Optional when gates input. Windows: wait, fill (Edit), click (Invoke button) only. No navigation or sensitive actions." });
 export const flowParameters = Type.Object({
   action: StringEnum(["run", "start", "status", "wait", "cancel"] as const),
-  observation: Type.Optional(Type.String({ minLength: 1, description: "run/start: latest DOM observation address of a disposable local browser opened by this session." })),
+  observation: Type.Optional(Type.String({ minLength: 1, description: "run/start: latest DOM observation of a local disposable browser or ui/full observation of a local Windows app opened by this session." })),
   steps: Type.Optional(Type.Array(step, { minItems: 1, maxItems: 6 })),
   timeout_ms: Type.Optional(Type.Integer({ minimum: 100, maximum: 30000, description: "Total run/start budget; default 5000." })),
   interval_ms: Type.Optional(Type.Integer({ minimum: 50, maximum: 1000, description: "Local sample interval; default 60." })),
@@ -29,10 +29,12 @@ export const flowParameters = Type.Object({
   id: Type.Optional(Type.String({ minLength: 1, maxLength: 64, description: "status/wait/cancel: the job id returned by start." })),
 }, { additionalProperties: false });
 export type FlowRequest = Static<typeof flowParameters>;
-interface Step { action?: WebAction; before: UiCondition[]; expect: UiCondition }
+interface Step { action?: WebAction; before: UiCondition[]; expect: UiCondition;
+  /** An adjacent native snapshot already passed readiness. Dispatch always samples again. */
+  readyHint?: boolean }
 export interface FlowPlan { steps: Step[]; timeout: number; interval: number; stable: number }
 export interface FlowTick { revision: string; phase: "ready" | "send" | "verify"; step: Step; budget: number }
-export interface FlowReply { state: "pending" | "matched" | "sent" | "stop" | "unknown"; reason?: string }
+export interface FlowReply { state: "pending" | "matched" | "sent" | "stop" | "unknown"; reason?: string; attempt?: ActionAttempt }
 export type FlowWorker = (tick: FlowTick, signal: AbortSignal) => Promise<FlowReply>;
 
 /** Validate and normalize every step before any window, observation or input is touched. */
@@ -81,6 +83,7 @@ export function flowRequest(raw: unknown): { id: string; action: "status" | "wai
 }
 
 export interface FlowReceipt {
+  backend: "browser" | "native";
   id: string; outcome: "running" | "verified" | "stopped" | "cancelled" | "timed_out" | "unknown";
   phase: FlowTick["phase"]; verified_steps: number; total: number; samples: number; elapsed_ms: number;
   action_attempts: ActionAttempt[]; reason?: string;
@@ -100,20 +103,20 @@ async function boundedTick(worker: FlowWorker, tick: FlowTick, signal: AbortSign
 
 /** Local executor. No autonomous plan is sent to the page: each dispatch requires a fresh host decision.
  * Only short probes occupy the session queue; unrelated work can proceed between them. */
-export class BrowserFlows {
+export class WindowFlows {
   private readonly jobs = new Map<string, Job>();
   busy(window: string) { return [...this.jobs.values()].some(j => j.window === window && j.receipt.outcome === "running"); }
   pending() {
     return [...this.jobs.values()].filter(j => j.receipt.outcome === "running").map(j => ({ kind: "computer" as const,
-      summary: `Browser flow ${j.receipt.verified_steps}/${j.receipt.total}`, startedAt: j.started, state: "open" as const, wakes: false as const }));
+      summary: `${j.receipt.backend} flow ${j.receipt.verified_steps}/${j.receipt.total}`, startedAt: j.started, state: "open" as const, wakes: false as const }));
   }
-  start(window: string, revision: string, plan: FlowPlan, worker: FlowWorker, signal?: AbortSignal): string {
+  start(window: string, revision: string, plan: FlowPlan, worker: FlowWorker, signal?: AbortSignal, backend: FlowReceipt["backend"] = "browser"): string {
     if (signal?.aborted) throw Error("Cancelled before start.");
     if (this.busy(window)) throw Error("This window already has a flow. Wait or cancel it first.");
-    if (this.pending().length >= 4) throw Error("Four browser flows are already active.");
+    if (this.pending().length >= 4) throw Error("Four window flows are already active.");
     for (const [id, j] of this.jobs) if (this.jobs.size >= 16 && j.receipt.outcome !== "running") this.jobs.delete(id);
     const id = randomUUID();
-    const receipt: FlowReceipt = { id, outcome: "running", phase: "ready", verified_steps: 0, total: plan.steps.length,
+    const receipt: FlowReceipt = { id, backend, outcome: "running", phase: "ready", verified_steps: 0, total: plan.steps.length,
       samples: 0, elapsed_ms: 0, action_attempts: [] };
     const job: Job = { window, receipt, started: Date.now(), abort: new AbortController(), done: Promise.resolve() };
     this.jobs.set(id, job);
@@ -135,13 +138,16 @@ export class BrowserFlows {
     };
     try {
       for (const step of plan.steps) {
-        r.phase = step.action ? "ready" : "verify";
+        const prepared = r.backend === "native" && plan.stable === 1 && step.readyHint;
+        r.phase = !step.action ? "verify" : prepared ? "send" : "ready";
         let matches = 0;
         while (!expired()) {
           const sending = r.phase === "send";
-          const attempt = sending ? { ...browserAttempt(step.action!, undefined, "unknown"), step: r.verified_steps } : undefined;
+          const attempt = !sending ? undefined : r.backend === "native" ? nativeAttempt(r.verified_steps, "semantic_action", {})
+            : { ...browserAttempt(step.action!, undefined, "unknown"), step: r.verified_steps };
           if (attempt) r.action_attempts.push(attempt); else r.samples++;
           const reply = await boundedTick(worker, { revision, step, phase: r.phase, budget: Math.max(1, Math.floor(deadline - performance.now())) }, signal);
+          if (attempt && reply.attempt) Object.assign(attempt, reply.attempt, { step: r.verified_steps });
           if (reply.state === "unknown") return stop("unknown", reply.reason ?? "Uncertain application state.");
           if (reply.state === "stop") {
             if (attempt) attempt.outcome = "refused";
@@ -149,7 +155,9 @@ export class BrowserFlows {
           }
           if (sending) {
             if (reply.state !== "sent") return stop("unknown", "Unexpected dispatch result.");
-            Object.assign(attempt!, browserAttempt(step.action!, undefined, "delivered"), { step: r.verified_steps });
+            if (r.backend === "browser") Object.assign(attempt!, browserAttempt(step.action!, undefined, "delivered"), { step: r.verified_steps });
+            else if (attempt?.outcome !== "delivered" || attempt.observed_route !== "native_uia")
+              return stop("unknown", "No confirmed native UI Automation dispatch.");
             r.phase = "verify"; matches = 0;
             continue;
           }
