@@ -705,19 +705,19 @@ export function registerComputerTools(pi: ExtensionAPI, resources: ComputerResou
   const aimed = (args: Record<string, unknown>) => args.target !== undefined ? String(args.target) : args.x !== undefined ? `${args.x},${args.y}` : "";
   const inputAnnotations = { readOnlyHint: false, destructiveHint: true, openWorldHint: true };
   if (resources.fast) pi.registerTool({
-    ...common, name: "computer_draft", label: "Verified Windows draft", annotations: inputAnnotations,
-    description: "Verify exact single-line text in a claimed local Windows Edit. check is read-only. For session-opened plain edits only: fill replaces the whole field via UIA, type uses focused empty Win32 Edit, repair allows one targeted correction of confirmed omissions. No submit, clipboard or credentials.",
+    ...common, name: "computer_draft", label: "Verified draft", annotations: inputAnnotations,
+    description: "Use auto for exact text on a session-opened Windows Edit or disposable DOM input/textarea/contenteditable. Empty by default; before authorizes exact prior plain text. Focus native Win32 editors first. check only reads. Legacy fill replaces the whole UIA value; type uses a focused empty Win32 Edit. No submit, clipboard, credentials or automatic fallback.",
     parameters: draftParameters,
     async execute(_id, params, signal, _update, ctx) {
       try {
         const r = await resources.draft(params, ctx.cwd, signal);
-        const text = `Draft ${r.outcome}: ${r.observed_units ?? "?"}/${r.expected_units} UTF-16 units, ${r.samples} samples, ${r.action_attempts.length} dispatch records, ${r.elapsed_ms} ms. ` +
+        const text = `Draft ${r.outcome} (${r.route ?? "unavailable"}): ${r.observed_units ?? "?"}/${r.expected_units} UTF-16 units, ${r.samples} samples, ${r.action_attempts.length} dispatch records, ${r.elapsed_ms} ms. ` +
           (r.first_difference !== undefined ? `First difference at offset ${r.first_difference}. ` : "") +
           (r.repaired ? "One omission correction verified. " : "") + (r.reason ?? "Value verified. Nothing submitted. Read again before input.");
         return { content: [{type:"text" as const,text}], details:r, structuredContent:JSON.parse(JSON.stringify({...r,text})) as JsonValue,
           ...(r.outcome === "verified" ? {} : {isError:true}) };
       } catch {
-        const text = "Draft not admitted. Use a fresh UI observation, unique writable Edit and the required ownership. No submit or automatic fallback.";
+        const text = "Draft not admitted. Check field capabilities, focus, length, ownership and current UI/DOM ref. No submit or automatic fallback.";
         return {content:[{type:"text" as const,text}],details:{},isError:true,structuredContent:{outcome:"refused",effect:"not-applied",text}};
       }
     },

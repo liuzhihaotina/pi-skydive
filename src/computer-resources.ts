@@ -9,7 +9,8 @@ import { parseComputerViews } from "./computer-views.ts";
 import { WindowFlows, flowRequest, type FlowReceipt } from "./window-flow.ts";
 import { popupRequest, type PopupReceipt } from "./windows-popup.ts";
 import { NativeFlow } from "./native-flow.ts";
-import { VerifiedDraft, draftRequest, type DraftReceipt } from "./verified-draft.ts";
+import { draftRequest, type DraftReceipt } from "./verified-draft.ts";
+import { nativeWriter } from "./auto-draft.ts";
 import { OutputWatches, outputRequest, type OutputReceipt } from "./output-watch.ts";
 import { captureLayout, PixelMatcher, VisualFlow } from "./visual-flow.ts";
 import { RegionObserver } from "./visual-memory.ts";
@@ -1288,20 +1289,24 @@ export class ComputerResources {
   async draft(raw: unknown, cwd: string, signal?: AbortSignal): Promise<DraftReceipt> {
     if (!this.fast) throw new ComputerRequestError("Verified drafts need the fast trial.");
     const p = draftRequest(raw), address = this.address(p.observation), epoch = this.flowEpoch, mode = this.getMode();
-    if (address.kind !== "observation" || address.hint) throw new ComputerRequestError("Give the UI observation address and a separate Edit ref.");
+    if (address.kind !== "observation" || address.hint) throw new ComputerRequestError("Give the observation address and a separate field ref.");
     const snapshot = this.snapshot(address.ref), window = snapshot.target.window_ref;
-    if (!window || !snapshot.result.details.ui || this.remoteWindow(window)) throw new ComputerRequestError("Read a local Windows window with ui/full first.");
+    const dom = snapshot.result.details.dom;
+    if (!window || this.remoteWindow(window) || (!dom && !snapshot.result.details.ui)) throw new ComputerRequestError("Read a local window or a disposable page first.");
+    if (dom && (!dom.flowRevision || refKind(p.target) !== "page" || !dom.snapshot.includes(`[ref=${p.target}]`)))
+      throw new ComputerRequestError("Use a current page ref on a local disposable browser.");
     this.checkFresh(window);
     const { session } = await this.route(cwd, snapshot.target, signal);
     const readOnly = p.action === "check";
     if (session !== this.local || signal?.aborted || epoch !== this.flowEpoch || mode !== this.getMode() || this.flows.busy(window) ||
-        this.drafts.has(window) || !this.grantsAuthority(address) || !(readOnly ? session.canReadReceipt(window) : session.canFlowNative(window)))
-      throw new ComputerRequestError("Need a fresh claimed window. Writing requires a session-opened Windows app.");
-    const draft = new VerifiedDraft(p, snapshot.result, session.windowTarget(window)!);
+        this.drafts.has(window) || !this.grantsAuthority(address) || (dom ? !session.isBrowserWindow(window) :
+          !(readOnly ? session.canReadReceipt(window) : session.canFlowNative(window))))
+      throw new ComputerRequestError("Need a fresh claimed window. Writing requires a session-opened Windows app or disposable page.");
+    const draft = dom ? undefined : nativeWriter(p, snapshot.result, session.windowTarget(window)!);
     const controller = new AbortController();
     this.drafts.set(window, controller); this.retireWindow(window);
     const stop = AbortSignal.any([controller.signal, AbortSignal.timeout(10_000), ...(signal ? [signal] : [])]);
-    try { return await session.verifiedDraft(window, address.ref, mode, draft, readOnly, stop); }
+    try { return await (draft ? session.verifiedDraft(window, address.ref, mode, draft, readOnly, stop) : session.pageDraft(window, address.ref, mode, p, stop)); }
     finally { this.drafts.delete(window); }
   }
 

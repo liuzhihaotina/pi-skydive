@@ -12,6 +12,7 @@ import { McpDriver } from "../../src/driver.ts";
 import { HumanStop } from "../../src/human-stop.ts";
 import { findBundledRuntime } from "../../src/native-runtime.ts";
 import { ComputerSession } from "../../src/session.ts";
+import { cases } from "../fixtures/draft-cases.ts";
 
 const enabled = process.platform === "win32" && process.env.LIVE_MACHINE === "local" && process.env.LIVE_DRAFT === "1";
 const original = "用模拟数据做一页机器人抓取看板：方块成功18次共20次，圆柱成功21次共30次，球成功9次共10次。列出各组成功率、合并成功率、最弱组和一条改进建议。深色横条图。只在本次新任务目录新建一个离线文件grasp5893.html，内嵌样式，不用脚本，不联网，不读其他文件。完成后简短回复总成功率和最弱组。";
@@ -25,7 +26,7 @@ test.skipIf(!enabled)("local SAFE Windows text integrity, one-shot correction, f
   const s = new ComputerSession(d, mode), r = new ComputerResources(async()=>s, ()=>s.close(),undefined,undefined,mode,true);
   const off = human.onStop(()=>{void r.cancelFlows();}), call = d.call.bind(d);
   let proc: ChildProcess | undefined, hwnd=0, held=false, actual="", walks=0, shots=0, drops=0;
-  const diagnostics = process.env.LIVE_DRAFT_PROBE==="1";
+  const diagnostics = process.env.LIVE_DRAFT_PROBE==="1", matrix=process.env.LIVE_AUTO_DRAFT==="1";
   let stats="";
   const guard=d.flowWindowReady.bind(d);
   if(diagnostics)d.flowWindowReady=async(t,id)=>{const b=await guard(t,id);if(!b)console.log("lab guard rejected",(await call("list_windows",{pid:t.pid})).structuredContent?.windows);return b;};
@@ -34,7 +35,7 @@ test.skipIf(!enabled)("local SAFE Windows text integrity, one-shot correction, f
     if (name === "list_apps") return {content:[],structuredContent:{apps:[{name:title, launch_path:"fixture:Draft"}]}};
     if (name === "launch_app") {
       expect(args).toEqual({launch_path:"fixture:Draft"});expect(proc).toBeUndefined();
-      proc=spawn(exe,[title,process.env.LIVE_DRAFT_IME==="inherit"?"inherit":"plain",diagnostics?"probe":""],{stdio:["ignore","pipe","ignore"]});
+      proc=spawn(exe,[title,matrix||process.env.LIVE_DRAFT_IME==="inherit"?"inherit":"plain",diagnostics?"probe":"",matrix?"matrix":""],{stdio:["ignore","pipe","ignore"]});
       const lines=createInterface({input:proc.stdout!,crlfDelay:Infinity});
       const [ready]=await once(lines,"line",{signal:AbortSignal.timeout(8000)});
       const [tag,pid,id]=String(ready).split(" ");expect(tag).toBe("READY");expect(Number(pid)).toBe(proc.pid);hwnd=Number(id);expect(hwnd).toBeGreaterThan(0);
@@ -85,6 +86,34 @@ test.skipIf(!enabled)("local SAFE Windows text integrity, one-shot correction, f
     const st=(await r.read(win,cwd,["state"]))!;
     if(!(st.details.state?.state as {foreground_at_target?:boolean})?.foreground_at_target){
       const focused=await r.manageWindow(win,cwd,{action:"focus"});expect(focused.details.status).toBe("delivered");
+    }
+    if (matrix) {
+      const failures:string[]=[];
+      for(const [control,reset] of [["DraftInput","ResetDraft"],["Multi","NewMulti"],["Rich","NewRich"]]) {
+        for (const [label,text] of cases) {
+          await click(reset);
+          const begin=now(), view=await read(), field=view.elements.find(e=>e.automation_id===control)!;
+          expect(field.focused).toBe(true);
+          sent.length=shots=walks=0;actual="";
+          const t=now(), receipt=await r.draft({action:"auto",observation:view.observation,target:field.hint,text},cwd), end=now();
+          await delay(35);
+          const exact=actual.replace(/\r\n/g,"\n")===text;
+          const expected=label==="lines"&&control==="DraftInput"?"refused":"verified";
+          console.log("WIN-DRAFT",JSON.stringify({control,label,units:text.length,route:receipt.route,status:receipt.outcome,actual:actual.length,exact,ms:+(end-t).toFixed(1),inclRead:+(end-begin).toFixed(1),sent,shots,walks,reason:receipt.reason}));
+          if(receipt.outcome!==expected||expected==="verified"&&!exact)failures.push(`${control}:${label}`);
+          if(receipt.outcome==="unknown") throw Error("Unexpected uncertain input. No replay.");
+          expect(sent).toHaveLength(expected==="refused"?0:1);expect(shots).toBe(0);
+          if (expected==="verified" && (label==="task" || label==="lines")) {
+            const after=await read(), target=after.elements.find(e=>e.automation_id===control)!.hint;
+            const check=await r.draft({action:"check",observation:after.observation,target,text},cwd);
+            expect(check.outcome).toBe("verified");expect(check.action_attempts).toHaveLength(0);
+            const fresh=await read();
+            const other=await r.draft({action:"auto",observation:fresh.observation,target:fresh.elements.find(e=>e.automation_id===control)!.hint,text:"never replace existing content"},cwd);
+            expect(other.outcome).toBe("refused");expect(other.action_attempts).toHaveLength(0);expect(actual.replace(/\r\n/g,"\n")).toBe(text);
+          }
+        }
+      }
+      expect(failures).toEqual([]);expect(events).toHaveLength(0);return;
     }
     const run=async(route:string,text:string,i:number)=>{
       await click("ResetDraft"); expect(actual).toBe("");

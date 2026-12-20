@@ -92,7 +92,7 @@ export class WindowIdentity {
 
   /** Create a private lifetime marker on discovery, or check one without recreating it. Calls must be serialized. */
   async identify(target: WindowTarget, create: boolean, signal?: AbortSignal, flow = false, report?: (hint: PopupHint) => void,
-    draft?: { expected: string; bounds: import("./highlight-geometry.ts").ScreenRect; accept(proof: string): void }): Promise<string | undefined> {
+    draft?: { expected: string; bounds: import("./highlight-geometry.ts").ScreenRect; kind?: "plain" | "multiline" | "rich"; accept(proof: string): void }): Promise<string | undefined> {
     if (signal?.aborted) throw new Error("Cancelled before window identity check.");
     await this.start();
     if (signal?.aborted) throw new Error("Cancelled before window identity check.");
@@ -110,7 +110,7 @@ export class WindowIdentity {
         this.pending = { flow, report, draft: draft?.accept, resolve: value => finish(undefined, value), reject: error => finish(error) };
         signal?.addEventListener("abort", abort, { once: true });
         this.channel!.input.write(JSON.stringify({ ...target, create, ...(flow ? { flow: true } : {}), ...(report ? { popup_hint: true } : {}),
-          ...(draft ? { draft: draft.expected, bounds: draft.bounds } : {}) }) + "\n", error => {
+          ...(draft ? { draft: draft.expected, bounds: draft.bounds, draft_kind: draft.kind ?? "plain" } : {}) }) + "\n", error => {
           if (error) finish(error);
         });
       });

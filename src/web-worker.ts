@@ -15,6 +15,7 @@ import { AgentProfileInUseError, lockAgentProfile } from "./agent-profile-lock.t
 import type { WebAction, WebDownload, WebEvaluation, WebLaunchOptions, WebLogEntry, WebSnapshotOptions, WebTab, WebTarget, WebTimelineEvent } from "./web-browser.ts";
 import type { ConditionResult, UiCondition } from "./ui-conditions.ts";
 import type { FlowReply, FlowTick } from "./window-flow.ts";
+import { pageDraft, type PageDraft, type PageDraftResult } from "./web-draft.ts";
 import { ariaTreeFromYaml, matchesAriaTemplate } from "./aria-match.ts";
 import { elementRect, framePoint, matchesViewport, pageImageSize, type CssBox, type Derive, type PageFrame, type PageGeometry } from "./web-geometry.ts";
 
@@ -872,6 +873,20 @@ async function pageBlocked(tab: Tab) {
       .some(el => el.getClientRects().length > 0 && getComputedStyle(el).visibility !== "hidden"))) !== false;
 }
 
+async function verifiedPageDraft(args: PageDraft, signal: AbortSignal): Promise<PageDraftResult> {
+  const tab = current();
+  const live = () => !!args.revision && args.revision === flowRevision() && tab === active;
+  pageFrame = undefined;
+  // A JS dialog can win the race while a Playwright evaluation is still pending. Retire its
+  // continuation even if someone dismisses the dialog immediately after this call returns.
+  const interrupted = new AbortController();
+  const result = await untilDialog(tab, pageDraft(tab.page, args, AbortSignal.any([signal, interrupted.signal]), live, () => pageBlocked(tab)));
+  if (result !== "dialog") return result;
+  interrupted.abort();
+  return { outcome: "unknown", attempted: args.action === "auto", delivered: false, samples: 0,
+    reason: "A dialog interrupted the page operation. Never replay." };
+}
+
 async function capturePageFrame() {
   pageFrame = undefined;
   const flow = flowRevision();
@@ -1041,13 +1056,14 @@ input.on("line", line => {
   let request: { id: number; op: string; args: never; cancelFlow?: number };
   try { request = JSON.parse(line); } catch { process.stdout.write(JSON.stringify({ error: { message: "Invalid worker request." } }) + "\n"); return; }
   if (request?.cancelFlow !== undefined) { flowStops.get(request.cancelFlow)?.abort(); return; }
-  const controller = request?.op === "flow" || request?.op === "visualFrame" ? new AbortController() : undefined;
+  const controller = request?.op === "flow" || request?.op === "visualFrame" || request?.op === "draft" ? new AbortController() : undefined;
   if (controller) flowStops.set(request.id, controller);
   operationsTail = operationsTail.then(async () => {
     let id: number | undefined;
     try {
       id = request.id;
-      const operation = controller ? (args: never) => request.op === "visualFrame" ? visualFrame(args, controller.signal) : flow(args, controller.signal)
+      const operation = controller ? (args: never) => request.op === "draft" ? verifiedPageDraft(args, controller.signal)
+        : request.op === "visualFrame" ? visualFrame(args, controller.signal) : flow(args, controller.signal)
         : Object.hasOwn(operations, request.op) ? operations[request.op] : undefined;
       if (!operation) throw new Error(`Unknown browser operation: ${request.op}`);
       process.stdout.write(JSON.stringify({ id, value: await operation(request.args) }) + "\n");

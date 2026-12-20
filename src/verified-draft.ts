@@ -8,24 +8,29 @@ import { shellDesktop } from "./shell-desktop.ts";
 import type { Action, ComputerResult, WindowTarget } from "./session.ts";
 import type { ActionAttempt } from "./action-attempt.ts";
 import type { UiElement } from "./ui-resources.ts";
+import { isPageDraftRef } from "./web-draft.ts";
 
 export const draftParameters = Type.Object({
-  action: StringEnum(["check", "fill", "type"] as const),
-  observation: Type.String({ minLength: 1, description: "Latest local Windows ui/full observation address, not a window." }),
-  target: Type.String({ minLength: 1, maxLength: 64, description: "Edit ref of this observation. Non-sensitive plain text only." }),
-  text: Type.String({ minLength: 1, maxLength: 1000, description: "Exact entire expected single-line value, including spaces. Never submits." }),
+  action: StringEnum(["auto", "check", "fill", "type"] as const),
+  observation: Type.String({ minLength: 1, description: "Current local Windows ui/full or disposable page DOM observation, not a window." }),
+  target: Type.String({ minLength: 1, maxLength: 64, description: "Current Edit hint (1:b) or top-level page ref (e5). Non-sensitive text only." }),
+  text: Type.String({ minLength: 1, maxLength: 2000, description: "Exact final value. auto/check: up to 2000 UTF-16 units; use LF for line breaks. fill/type: one line up to 1000." }),
+  before: Type.Optional(Type.String({ maxLength: 2000, description: "auto only. Exact prior text authorized for replacement, default empty. Rich markup is never flattened." })),
   repair: Type.Optional(Type.Boolean({ description: "type only: allow a single targeted whole-value correction of proven missing characters in our own plain Edit." })),
 }, { additionalProperties: false });
 export type DraftRequest = Static<typeof draftParameters>;
 export function draftRequest(raw: unknown): DraftRequest {
   if (!Value.Check(draftParameters, raw)) throw Error("Invalid draft fields.");
   const r = raw as DraftRequest;
-  if (!/^[0-9a-z]+:[a-z]+$/.test(r.target) || r.text.length > 1000 || !r.text.trim() ||
-      /[\x00-\x1f\x7f-\x9f\u2028\u2029\uD800-\uDFFF]/u.test(r.text) || (r.repair !== undefined && r.action !== "type"))
-    throw Error("Use one current Edit hint, single-line text up to 1000 UTF-16 units, and repair only with type.");
+  const multi = r.action === "auto" || r.action === "check";
+  const invalid = (s: string) => s.length > (multi ? 2000 : 1000) || /[\x00-\x09\x0b-\x1f\x7f-\x9f\u2028\u2029\uD800-\uDFFF]/u.test(s) || (!multi && s.includes("\n"));
+  if ((!/^[0-9a-z]+:[a-z]+$/.test(r.target) && !(multi && isPageDraftRef(r.target))) || !r.text.trim() || invalid(r.text) ||
+      (r.before !== undefined && (r.action !== "auto" || invalid(r.before))) || (r.repair !== undefined && r.action !== "type"))
+    throw Error("Use an Edit hint or page ref, exact text (LF only for auto/check), before only with auto and repair only with type.");
   return { ...r };
 }
 export interface DraftReceipt {
+  route?: "native-batch" | "uia-value" | "win32-value" | "win32-rich" | "native-check" | import("./web-draft.ts").DomRoute;
   outcome: "verified" | "mismatch" | "refused" | "unknown";
   effect: "applied" | "not-applied" | "unknown";
   expected_units: number; observed_units?: number; first_difference?: number;
@@ -43,7 +48,7 @@ export function difference(want: string, got: string) {
 function key(e: UiElement) {
   return { id: e.automation_id, name: e.uia_name, role: e.role, cls: e.class_name, bounds: e.bounds.native_screen, parent: e.parent_hint === null };
 }
-function inspect(view: ComputerResult, target: WindowTarget) {
+export function inspectDraft(view: ComputerResult, target: WindowTarget) {
   const { state, ui, observation_id, captured, status, popup_hint } = view.details;
   const desk = shellDesktop(state?.virtual_desktop), bounds = screenRect(state?.window_bounds);
   if (popup_hint || status !== "observed" || !captured?.ui || !observation_id || !ui || ui.observation_id !== observation_id ||
@@ -59,21 +64,22 @@ function usable(e?: UiElement): e is UiElement {
   return !!e && e.role === "Edit" && e.enabled === true && e.password === false && e.offscreen === false && !!e.bounds.native_screen &&
     !e.text_truncated && !!e.element_token;
 }
-interface DraftIO {
+export interface DraftIO {
   sample(): Promise<ComputerResult>;
   dispatch(action: Action, confirm?: () => Promise<boolean>): Promise<ComputerResult>;
-  proof(expected: string, bounds: ScreenRect): Promise<string | undefined>;
+  proof(expected: string, bounds: ScreenRect, kind?: "plain" | "multiline" | "rich"): Promise<string | undefined>;
   allowed(): boolean;
   signal: AbortSignal;
 }
 /** The only permitted second write is an explicit, absolute SetValue after a known delivered
  * foreground type and three identical, freshly bound omission samples. No Enter or clipboard. */
 export class VerifiedDraft {
-  private readonly layout: ReturnType<typeof inspect>["layout"];
+  private readonly layout: ReturnType<typeof inspectDraft>["layout"];
   private readonly initial: UiElement;
   private readonly initialSnapshot: unknown;
   constructor(private readonly request: DraftRequest, observation: ComputerResult, private readonly window: WindowTarget) {
-    const { ui, layout } = inspect(observation, window);
+    if (request.action === "auto" || request.text.length > 1000 || request.text.includes("\n")) throw Error("Use the capability router for this draft.");
+    const { ui, layout } = inspectDraft(observation, window);
     const field = ui.elements.find(e => e.hint === request.target);
     if (!usable(field)) throw Error("Use a visible, unambiguous non-password Edit from a complete ui/full read.");
     this.initial = field; this.layout = layout; this.initialSnapshot = ui.snapshot_id;
@@ -92,14 +98,14 @@ export class VerifiedDraft {
     let correction: DraftReceipt["correction"];
     const proof = (value: string) => io.proof(value, this.initial.bounds.native_screen!);
     const finish = (outcome: DraftReceipt["outcome"], reason?: string): DraftReceipt => ({
-      outcome, effect: inFlight || attempts.some(a => a.outcome !== "refused") ? outcome === "verified" ? "applied" : "unknown" : "not-applied",
+      outcome, route: action === "check" ? "native-check" : action === "fill" ? "uia-value" : "native-batch", effect: inFlight || attempts.some(a => a.outcome !== "refused") ? outcome === "verified" ? "applied" : "unknown" : "not-applied",
       samples, expected_units: text.length, elapsed_ms: Math.round(performance.now() - start), repaired: attempts.length === 2 && outcome === "verified",
       ...(last !== null ? { observed_units: last.length, ...(last === text ? {} : { first_difference: difference(text, last).at }) } : {}),
       action_attempts: attempts, ...(correction ? {correction} : {}), ...(reason ? {reason} : {}),
     });
     const guard = () => { if (!io.allowed() || io.signal.aborted) throw Error("Stopped"); };
     const sample = async () => {
-      guard(); const { ui, layout } = inspect(await io.sample(), this.window); guard(); samples++;
+      guard(); const { ui, layout } = inspectDraft(await io.sample(), this.window); guard(); samples++;
       if (!isDeepStrictEqual(layout, this.layout) || observed.has(ui.snapshot_id)) throw Error("Changed or stale");
       observed.add(ui.snapshot_id);
       const found = ui.elements.filter(e => this.initial.automation_id ? e.automation_id === this.initial.automation_id : isDeepStrictEqual(key(e), key(this.initial)));

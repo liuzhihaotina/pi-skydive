@@ -244,11 +244,12 @@ export class McpDriver implements Driver {
   }
 
   /** Read-only comparison inside the existing local lifetime peer. No text is returned. */
-  async draftProof(target: WindowTarget, identity: string, expected: string, bounds: import("./highlight-geometry.ts").ScreenRect): Promise<string | undefined> {
+  async draftProof(target: WindowTarget, identity: string, expected: string, bounds: import("./highlight-geometry.ts").ScreenRect,
+    kind?: "plain" | "multiline" | "rich"): Promise<string | undefined> {
     if (this.sourceDomain || this.inputStopped || !this.windowIdentity) return;
     let proof: string | undefined;
     const current = await this.windowIdentity.identify(target, false, undefined, true, undefined,
-      { expected, bounds, accept: value => { proof = value; } });
+      { expected, bounds, kind, accept: value => { proof = value; } });
     return current === identity && !this.inputStopped ? proof : undefined;
   }
 

@@ -34,7 +34,8 @@ export default async function computerUse(pi: ExtensionAPI): Promise<void> {
   let canEnterSafe = () => true;
   const humanStop = new HumanStop();
   let session: ComputerSession | undefined;
-  const getMode = registerComputerMode(pi, async () => { visuals.clear(); session?.cancelPopups(); }, () => canEnterSafe(), humanStop);
+  let cancelWork: (() => Promise<void>) | undefined;
+  const getMode = registerComputerMode(pi, async () => { visuals.clear(); await cancelWork?.(); }, () => canEnterSafe(), humanStop);
   const preferences = new PreferencesController(images, visuals, getMode);
   let currentContext: ExtensionContext | undefined;
   const restorePreferences = async (ctx: ExtensionContext) => {
@@ -79,6 +80,7 @@ export default async function computerUse(pi: ExtensionAPI): Promise<void> {
     session = undefined;
     return result;
   }, openSandbox, connectMachine, getMode);
+  cancelWork = () => provider.resources.cancelFlows();
   canEnterSafe = () => !provider.resources.hasUnapprovedAgentBrowser();
   // Every extension has loaded by session_start, so an IDE that accepts the provider has done so by now.
   let registered = false;

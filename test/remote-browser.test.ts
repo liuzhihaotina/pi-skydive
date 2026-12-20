@@ -15,7 +15,8 @@ async function fixture() {
   await writeFile(path.join(source, "package.json"), '{"type":"module"}');
   await writeFile(path.join(playwright, "package.json"), '{"name":"playwright-core"}');
   await writeFile(path.join(playwright, "lib", "code.js"), "export const x = 1;\n");
-  return { source, home, playwright, runner: localRunner() };
+  // This fixture represents a POSIX remote. Git Bash realpath on Windows emits forward slashes.
+  return { source, home: home.split(path.sep).join("/"), playwright, runner: localRunner() };
 }
 
 test("a supplied remote Node is reused without trying to install another one", async () => {

@@ -23,7 +23,9 @@ import { browserAttempt, nativeAttempt, type ActionAttempt } from "./action-atte
 import type { FlowReply, FlowTick } from "./window-flow.ts";
 import type { NativeFlow } from "./native-flow.ts";
 import { WindowsPopups, type PopupRequest, type PopupReceipt } from "./windows-popup.ts";
-import type { VerifiedDraft, DraftReceipt } from "./verified-draft.ts";
+import type { DraftRequest, DraftReceipt } from "./verified-draft.ts";
+import type { NativeWriter } from "./auto-draft.ts";
+import { isPageDraftRef, type PageDraft, type PageDraftResult } from "./web-draft.ts";
 import { outputUi, type OutputProbe, type OutputStart } from "./output-watch.ts";
 import { captureLayout, type PixelMatcher, type VisualFlow, type VisualStep } from "./visual-flow.ts";
 import type { RegionObserver } from "./visual-memory.ts";
@@ -124,7 +126,7 @@ export interface Driver {
   identity(target: WindowTarget, create: boolean, signal?: AbortSignal, report?: (hint: PopupHint) => void): Promise<string | undefined>;
   /** A guarded lifetime check for the one enabled, visible top-level window of a local app. */
   flowWindowReady?(target: WindowTarget, identity: string): Promise<boolean>;
-  draftProof?(target: WindowTarget, identity: string, expected: string, bounds: ScreenRect): Promise<string | undefined>;
+  draftProof?(target: WindowTarget, identity: string, expected: string, bounds: ScreenRect, kind?: "plain" | "multiline" | "rich"): Promise<string | undefined>;
   /**
    * A second driver process on the same desktop for captures that run while this one acts: a driver answers one call
    * at a time, so a capture sent during a long drag would wait for its end. Absent where only one connection exists.
@@ -1894,7 +1896,44 @@ export class ComputerSession {
     }, close: async () => { if (reader && reader !== this.driver) await reader.close(); } };
   }
 
-  verifiedDraft(ref: string, first: string, mode: ComputerMode, draft: VerifiedDraft, readOnly: boolean, signal: AbortSignal): Promise<DraftReceipt> {
+  /** Only current AI refs on local disposable pages. No browser attachment or pixel fallback. */
+  pageDraft(ref: string, first: string, mode: ComputerMode, req: DraftRequest, signal: AbortSignal): Promise<DraftReceipt> {
+    return this.queue<DraftReceipt>(async () => {
+      const start = performance.now(), entry = this.entries.get(ref), write = req.action === "auto";
+      const revision = entry?.dom?.page.flowRevision;
+      const live = () => !!entry?.owned && !!entry.web && !this.driver.sourceDomain && !this.scope.launchedOnly && !entry.pendingApproval &&
+        this.getMode() === mode && !signal.aborted && !this.driver.inputStopped && this.inputAllowed(entry) &&
+        this.entries.get(ref) === entry && (!this.driver.windowClaims || this.claims.has(entry.target.window_id));
+      if (!entry?.web || !live() || entry.dom?.id !== first || !revision || !isPageDraftRef(req.target) ||
+          !entry.dom.page.snapshot.includes(`[ref=${req.target}]`) || (!write && req.action !== "check"))
+        throw Error("No bound page draft target.");
+      const browser = entry.web;
+      const params: PageDraft = { revision, ref: req.target, action: write ? "auto" : "check", text: req.text, before: req.before ?? "" };
+      entry.dom = undefined; entry.observation = undefined; entry.detail = undefined; entry.windowState = undefined; entry.frame = undefined;
+      if (write) await this.activity(entry, { kind: "action" }, signal, undefined, undefined, "fill");
+      if (!live() || await this.current(ref) !== entry || !live()) throw Error("Permission or window changed.");
+      const unknown: PageDraftResult = { outcome: "unknown", samples: 0, attempted: write, delivered: false, reason: "Interrupted page operation. Do not replay." };
+      let result: PageDraftResult;
+      try {
+        result = await browser.request<PageDraftResult>("draft", params, signal, 5000);
+        if (!live() || await this.current(ref) !== entry || !live() || !result || (!write && result.attempted) ||
+            (result.outcome === "verified" && (result.observed_units !== req.text.length || result.samples < 2 ||
+              result.attempted !== result.delivered || !result.route))) result = unknown;
+      } catch { result = unknown; }
+      const attempts = result.attempted ? [browserAttempt({ action: "fill", target: {ref:req.target}, text:req.text }, undefined,
+        result.delivered ? "delivered" : "unknown")] : [];
+      if (attempts.length && result.route === "dom-linebreaks") {
+        attempts[0].operation = "insert_text";
+        attempts[0].requested_route = "browser_command";
+        if (result.delivered) attempts[0].observed_route = "browser_command";
+      }
+      return { route: result.route, outcome: result.outcome, effect: !attempts.length ? "not-applied" : result.outcome === "verified" ? "applied" : "unknown",
+        expected_units: req.text.length, observed_units: result.observed_units, first_difference: result.first_difference,
+        samples: result.samples, repaired: false, elapsed_ms: Math.round(performance.now() - start), action_attempts: attempts, reason: result.reason };
+    });
+  }
+
+  verifiedDraft(ref: string, first: string, mode: ComputerMode, draft: NativeWriter, readOnly: boolean, signal: AbortSignal): Promise<DraftReceipt> {
     return this.queue<DraftReceipt>(async () => {
       const entry = this.entries.get(ref);
       const allowed = () => !signal.aborted && this.getMode() === mode && entry === this.entries.get(ref) &&
@@ -1908,7 +1947,7 @@ export class ComputerSession {
             if (!allowed() || !await this.driver.flowWindowReady?.(entry.target, entry.identity)) throw Error("Draft window not ready.");
             return view;
           },
-          proof: async (value, bounds) => allowed() ? this.driver.draftProof?.(entry.target, entry.identity, value, bounds) : undefined,
+          proof: async (value, bounds, kind) => allowed() ? this.driver.draftProof?.(entry.target, entry.identity, value, bounds, kind) : undefined,
           dispatch: (action, confirm) => {
             if (readOnly || !allowed()) throw Error("No draft input authority.");
             return this.actionWork(action, signal, allowed, confirm)();

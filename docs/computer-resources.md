@@ -90,15 +90,24 @@ A frame click is only for that action; keep using locators for nearby DOM contro
 
 ### Verified drafts and output watches (fast trial, local Windows)
 
-`computer_draft` operates on an Edit **hint and its current observation**, never on screen coordinates. For example, after a `ui` or `full` read:
+`computer_draft` operates on a **field ref and its current observation**, never on guessed coordinates or an executable name. The default recommended action is `auto`. Use the `Observation:` from a fresh native `ui`/`full` or a disposable browser DOM read. For example, for two separate observations:
 
 ```json
-{"action":"fill","observation":"computer:local/o1","target":"1:b","text":"WPS E2E | 中文输入验证 662212"}
+{"action":"auto","observation":"computer:local/o1","target":"1:b","text":"WPS E2E | 中文输入验证 662212"}
 ```
+
+```json
+{"action":"auto","observation":"computer:local/o2","target":"f1e4","text":"First line\n\nSecond line  with  spaces"}
+```
+
+- `auto` requires a session-opened, local authorized target. It selects a single route **before** editing. Empty targets by default; an exact `before` string only authorizes replacing that prior plain value. No automatic replacement of pre-existing rich text. If the final value already matches, verify without writing. No fallback on refusal or unknown. The receipt reports `route`, UTF-16 lengths, stability samples and attempts, not the field contents. An explicit new read is required for a fresh ref.
+- Windows: prefer writable UIA ValuePattern (`uia-value`). Standard Win32 Edit/RichEdit variants additionally require the focused child's physical rectangle, style, text and input epoch (`win32-value`, `win32-rich`). The check treats a terminal rich paragraph mark as provider metadata **only** with independent exact Win32 text evidence. A missing UIA value never proves emptiness on its own. If no value provider exists, only an eligible focused empty plain Win32 control can take the bounded `native-batch` route. No IME setting change or clipboard. Embedded web and opaque custom controls do not get speculative native writes.
+- Browser: only current top-document refs on disposable HTTP(S) pages, not attached or persistent profiles. `dom-input` and `dom-textarea` use a bound element handle, not a locator that could select a new element. A blank `contenteditable` can take `dom-editable` or, for literal multiline text in a preformatted host, `dom-linebreaks`. The latter requires a supported native editing command, uses decimal character references only and respects a cancelled `beforeinput`. It never interpolates user markup. A single edit may raise multiple application events; never use it where typing itself would perform a sensitive action. No Enter or submit. Refuse obscured, readonly, password, file, payment-autofill or code controls. Focus loss, replacement, dialog or navigation interrupts. Do not retry uncertain effects.
+- `auto` and `check` support up to 2000 UTF-16 units, LF only, no tabs or control characters. Native CRLF expansion must also fit 2000. Newlines require multiline capability. `check` is read-only and may also verify a claimed existing native field under desktop-wide permission. Two fresh exact results are required. This verifies a field, not a saved file or the whole buffer of a virtual editor.
 
 - `fill` is explicit permission to replace the entire named field via ValuePattern. It is not append. `type` requires a focused empty standard Win32 Edit, independently checked by HWND, physical bounds and exact control text; it uses one foreground `type_text` request with `delay_ms:0`. Neither path uses the clipboard, presses Enter, submits nor switches the input method. These writes are restricted to already claimed, session-opened local Windows windows, with a complete UIA tree, non-sensitive writable plain Edit and unique AutomationId. Browser pages use their own tools. Rich Electron editors and document canvases are **not** equivalent to plain Edits.
 - Only `type` accepts `repair:true`. After proven foreground delivery, three identical nonempty strict-subsequence values and a fresh same-value check may allow a **single** targeted absolute SetValue. The last input tick, focused child, layout, permissions, observation and lifetime are checked again at admission. Unknown input, interference, a new popup, insertion, substitution, rearrangement, missing value or refusal never triggers a repair. Success requires two new exact reads. A provider may independently transform text; verification measures the control value, not a saved document.
-- `check` is read-only and may also verify a claimed existing window when desktop-wide access is already allowed. Single line, 1–1000 UTF-16 units. Comparisons preserve spaces, punctuation and Unicode composition. No field contents in the receipt. On mismatch it reports lengths and the zero-based first differing UTF-16 offset. `verified` is not permission to submit. Read again after this operation.
+- The explicit `fill` and `type` actions remain single-line, 1–1000 UTF-16 units. Comparisons preserve spaces, punctuation and Unicode composition. A mismatch reports lengths and the zero-based first differing UTF-16 offset. `verified` is not permission to submit.
 
 `computer_result` is a separate **read-only observer** for an intended new artifact and an independent completion label:
 
