@@ -60,7 +60,7 @@ export function remoteIdentityPeer(port: number, host = "127.0.0.1", relay?: Rel
 export class WindowIdentity {
   private channel?: IdentityChannel;
   private exited?: Promise<void>;
-  private pending?: { flow: boolean; report?: (hint: PopupHint) => void; draft?: (proof: string) => void; resolve(value: string | undefined): void; reject(error: Error): void };
+  private pending?: { flow: boolean; report?: (hint: PopupHint) => void; proof?: (proof: string) => void; active: boolean; resolve(value: string | undefined): void; reject(error: Error): void };
 
   constructor(private readonly connect: IdentityConnector) {}
 
@@ -79,11 +79,12 @@ export class WindowIdentity {
       this.pending = undefined;
       if (!pending) return;
       try {
-        const state = JSON.parse(line) as { identity?: string | null; error?: string; flow_ready?: boolean; popup_hint?: unknown; draft?: unknown };
+        const state = JSON.parse(line) as { identity?: string | null; error?: string; flow_ready?: boolean; popup_hint?: unknown; draft?: unknown; active?: unknown };
         if (state.error) pending.reject(new Error(state.error));
         else {
           if (state.identity && (state.popup_hint === "dialog" || state.popup_hint === "open_with")) pending.report?.(state.popup_hint);
-          if (state.identity && typeof state.draft === "string" && /^\d+:\d+$/.test(state.draft)) pending.draft?.(state.draft);
+          const epoch = pending.active ? state.active : state.draft;
+          if (state.identity && state.flow_ready === true && typeof epoch === "string" && /^[1-9]\d*:\d+$/.test(epoch)) pending.proof?.(epoch);
           pending.resolve(pending.flow && state.flow_ready !== true ? undefined : state.identity ?? undefined);
         }
       } catch { pending.reject(new Error("Invalid window identity response.")); }
@@ -92,7 +93,8 @@ export class WindowIdentity {
 
   /** Create a private lifetime marker on discovery, or check one without recreating it. Calls must be serialized. */
   async identify(target: WindowTarget, create: boolean, signal?: AbortSignal, flow = false, report?: (hint: PopupHint) => void,
-    draft?: { expected: string; bounds: import("./highlight-geometry.ts").ScreenRect; kind?: "plain" | "multiline" | "rich"; accept(proof: string): void }): Promise<string | undefined> {
+    draft?: { expected: string; bounds: import("./highlight-geometry.ts").ScreenRect; kind?: "plain" | "multiline" | "rich"; accept(proof: string): void }
+      | { active: true; accept(proof: string): void }): Promise<string | undefined> {
     if (signal?.aborted) throw new Error("Cancelled before window identity check.");
     await this.start();
     if (signal?.aborted) throw new Error("Cancelled before window identity check.");
@@ -107,10 +109,10 @@ export class WindowIdentity {
         };
         const abort = () => finish(new Error("Cancelled during window identity check."));
         const timer = setTimeout(() => finish(new Error("Window identity check timed out.")), 15_000);
-        this.pending = { flow, report, draft: draft?.accept, resolve: value => finish(undefined, value), reject: error => finish(error) };
+        this.pending = { flow, report, proof: draft?.accept, active: !!draft && "active" in draft, resolve: value => finish(undefined, value), reject: error => finish(error) };
         signal?.addEventListener("abort", abort, { once: true });
         this.channel!.input.write(JSON.stringify({ ...target, create, ...(flow ? { flow: true } : {}), ...(report ? { popup_hint: true } : {}),
-          ...(draft ? { draft: draft.expected, bounds: draft.bounds, draft_kind: draft.kind ?? "plain" } : {}) }) + "\n", error => {
+          ...(draft ? "active" in draft ? {active:true} : { draft: draft.expected, bounds: draft.bounds, draft_kind: draft.kind ?? "plain" } : {}) }) + "\n", error => {
           if (error) finish(error);
         });
       });

@@ -27,7 +27,7 @@ export function nativeAttempt(step: number, name: string, args: Record<string, u
   return { step, attempt: 0, operation: name,
     requested_route: args.uia_only === true || name === "semantic_action" || name === "invoke_menu" ? "native_uia" : "native_input",
     observed_route: route === "accessibility" ? "native_uia" : route === "native" || route === "posted" || route === "synthetic_events" ||
-      (route === "global_input" && name === "type_text" && evidence?.actual_delivery === "foreground") ? "native_input" : "unknown",
+      (route === "global_input" && (name === "type_text" || name === "click") && evidence?.actual_delivery === "foreground") ? "native_input" : "unknown",
     requested_delivery: mode === "foreground" || mode === "background" ? mode : "not_applicable",
     observed_delivery: evidence?.actual_delivery ?? "unknown", outcome, code: evidence?.code ?? null };
 }

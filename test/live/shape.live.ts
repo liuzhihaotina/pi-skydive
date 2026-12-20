@@ -1,0 +1,124 @@
+import { execFile, spawn, type ChildProcess } from "node:child_process";
+import { once } from "node:events";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { createInterface } from "node:readline";
+import { join, resolve } from "node:path";
+import { promisify } from "node:util";
+import { setTimeout as sleep } from "node:timers/promises";
+import { expect, test } from "vitest";
+import { ComputerResources, requireComputerAddress as at } from "../../src/computer-resources.ts";
+import { ComputerSession } from "../../src/session.ts";
+import { McpDriver } from "../../src/driver.ts";
+import { findBundledRuntime } from "../../src/native-runtime.ts";
+import { HumanStop } from "../../src/human-stop.ts";
+
+const enabled=process.platform==="win32" && process.env.LIVE_MACHINE==="local" && process.env.LIVE_SHAPE==="1";
+const within={x:12,y:80,width:736,height:220}, anchor={x:22,y:22,width:46,height:28};
+const expectLamp={x:630,y:326,width:60,height:24,match:"#32CD32"};
+const now=()=>Math.round(performance.now()*10)/10;
+
+// The scene has no child controls. Only the original left-hand plus is identified by the caller.
+// The fixture journal is used for test setup and after-the-fact evidence, never for target decisions.
+test.skipIf(!enabled)("SAFE WinForms: discover a drawn control, track rescaling and verify one active click",async()=>{
+  const rt=await findBundledRuntime(),human=new HumanStop(),mode=()=>"safe" as const;
+  await mkdir(".tmp",{recursive:true}); const cwd=await mkdtemp(resolve(".tmp/shape-"));
+  const title=`V11 local pixel test ${Date.now()}`,exe=join(cwd,"ShapeWindow.exe");
+  const driver=new McpDriver({command:rt.command,bundled:rt,runtime:"windows-desktop",escapeStop:true},undefined,undefined,human,()=>"Painted target lab");
+  const s=new ComputerSession(driver,mode);const r=new ComputerResources(async()=>s,()=>s.close(),undefined,undefined,mode,true);
+  const off=human.onStop(()=>{void r.cancelFlows();});const raw=driver.call.bind(driver);
+  let child:ChildProcess|undefined,hwnd=0,claimed=false,tracking=false,shots=0,walks=0,clicks=0,latest:unknown,blocked=false;
+  const events:{name:string;ms:number}[]=[];
+  let delayed=false;
+  driver.call=async(name,args,signal)=>{
+    if(name==="list_apps")return {content:[],structuredContent:{apps:[{name:title,launch_path:"fixture:shapes"}]}};
+    if(name==="launch_app"){
+      expect(child).toBeUndefined();expect(args).toEqual({launch_path:"fixture:shapes"});
+      child=spawn(exe,[title],{stdio:["pipe","pipe","ignore"]});
+      const lines=createInterface({input:child.stdout!,crlfDelay:Infinity});
+      const [ready]=await once(lines,"line",{signal:AbortSignal.timeout(9000)});
+      const [tag,pid,id]=String(ready).split(" ");expect(tag).toBe("READY");expect(+pid).toBe(child.pid);hwnd=+id;expect(hwnd).toBeGreaterThan(0);
+      lines.on("line",l=>{const [name,t]=l.split(" ");events.push({name,ms:+t});});
+      return {content:[],structuredContent:{pid:child.pid}};
+    }
+    if(name==="list_windows"){
+      if(!child)return {content:[],structuredContent:{windows:[]}};
+      const rows=(await raw(name,{pid:child.pid},signal)).structuredContent!.windows as {pid:number;window_id:number}[];
+      return {content:[],structuredContent:{windows:rows.filter(w=>w.pid===child!.pid&&w.window_id===hwnd)}};
+    }
+    const t=(args.target??args) as Record<string,unknown>;
+    if(t.window_id!==hwnd || (name!=="release_window"&&t.pid!==child?.pid) || !["claim_window","release_window","get_window_state","get_window_control_state","manage_window","click"].includes(name) ||
+      (name==="manage_window"&&(!claimed||tracking||args.operation!=="focus"||human.stopped))){blocked=true;throw Error("Unexpected window or command");}
+    if(name==="click"){
+      const {x,y}=args;
+      if(!claimed||!tracking||clicks||human.stopped||!args.capture_id||args.capture_id!==latest||args.delivery_mode!=="foreground"||
+        typeof x!=="number"||typeof y!=="number"||x<within.x||y<within.y||x>=within.x+within.width||y>=within.y+within.height){blocked=true;throw Error("Invalid or repeated lab input");}
+      clicks++;
+    }
+    if(tracking&&name==="get_window_state"){shots++;if(args.include_accessibility_tree!==false)walks++;}
+    const res=await raw(name,args,signal);
+    if(name==="get_window_state"){
+      latest=res.structuredContent?.capture_id;
+      if(tracking && delayed && shots>1)await sleep(310); // exceed the final 250 ms freshness budget
+    }
+    if(name==="claim_window")claimed=res.structuredContent?.status==="claimed";
+    if(name==="click")console.log("native click",res.structuredContent?.route,res.structuredContent?.code,(res.structuredContent?.delivery as {mode?:string})?.mode);
+    return res;
+  };
+  try{
+    await promisify(execFile)(join(process.env.SystemRoot!,"Microsoft.NET","Framework64","v4.0.30319","csc.exe"),
+      ["/nologo","/target:winexe",`/out:${exe}`,resolve("test/fixtures/ShapeWindow.cs")],{windowsHide:true});
+    await s.beginDesktopActivity("Check a moving plus on a disposable test form");
+    const open=await r.perform(at("computer:machine/local"),cwd,JSON.stringify({action:"open",app:title}));
+    expect(open.details).toMatchObject({mode:"safe",status:"observed",target:{pid:child!.pid,window_id:hwnd}});expect(claimed).toBe(true);
+    const win=at("computer:window/"+open.details.window_ref);
+    const state=(await r.read(win,cwd,["state"]))!;
+    // Explicit fixture setup before the baseline. The product must never focus a window to satisfy the guard.
+    if(!(state.details.state?.state as {foreground_at_target?:boolean})?.foreground_at_target)
+      expect((await r.manageWindow(win,cwd,{action:"focus"})).details.status).toBe("delivered");
+    const cases=process.env.LIVE_SHAPE_QUICK==="1"?["large","duplicate","covered"]:
+      ["normal","small","large","normal","large","small","normal","duplicate","covered","missing","anchor","late","noop","popup"];
+    for(const [i,kind] of cases.entries()){
+      expect(human.stopped).toBe(false);
+      delayed=kind==="late";
+      events.length=shots=walks=clicks=0;child!.stdin!.write(`${kind} ${i}\n`);
+      for(let j=0;j<90&&!events.some(e=>e.name==="armed");j++)await sleep(10);
+      expect(events[0]?.name).toBe("armed");await sleep(85);
+      tracking=true;const begin=now();const view=(await r.read(win,cwd,["image",'capture:{"maxLongEdge":960,"scale":1}']))!;
+      expect(view.details.captured).toEqual({image:true,ui:false});
+      const observation=r.shorten("computer:observation/"+view.details.observation_id);
+      const report=await r.vision({observation,within},cwd);
+      expect(shots).toBe(1);expect(r.grantsAuthority(r.address(observation))).toBe(true);
+      expect(report.candidates,JSON.stringify(report)).toHaveLength(2);
+      const initial=report.candidates.sort((a,b)=>a.x-b.x)[0];expect(initial.distinctive).toBe(true);
+      const {x,y,width,height}=initial;
+      const when={x,y,width,height,match:"shape",within,min_shift_px:120};
+      const start=now();child!.stdin!.write("go\n");
+      const done=await r.flow({action:"run",observation,visual:{active:true,anchor,steps:[{action:"click",when,expect:expectLamp}]},
+        timeout_ms:["missing","covered","noop"].includes(kind)?1800:4200,interval_ms:75,stable:3},cwd);
+      const end=now();tracking=false;await sleep(100);
+      const elapsed=(name:string)=>events.find(e=>e.name===name)?.ms;
+      const hit=elapsed("hit"),ready=elapsed("ready");
+      console.log("SHAPE-WIN",JSON.stringify({kind,i,status:done.outcome,reason:done.reason,discovery:report.elapsed_ms,
+        ms:+(end-start).toFixed(1),inclRead:+(end-begin).toFixed(1),reaction:hit!==undefined&&ready!==undefined?hit-ready:null,
+        shots,walks,clicks,origin:{x:x+width/2,y:y+height/2},location:done.location,events,timeline:done.timeline?.events,attempts:done.action_attempts}));
+      expect(blocked).toBe(false);expect(walks).toBe(0);expect(events.some(e=>e.name==="wrong")).toBe(false);
+      expect(r.grantsAuthority(r.address(observation))).toBe(false);
+      if(["normal","small","large","noop"].includes(kind)){
+        expect(done.outcome).toBe(kind==="noop"?"timed_out":"verified");expect(clicks).toBe(1);
+        expect(hit).toBeDefined();expect(ready).toBeDefined();expect(hit!).toBeGreaterThanOrEqual(ready!);
+        expect(events.filter(e=>e.name==="hit")).toHaveLength(1);
+        expect(done.location!.width).toBe(kind==="small"?48:kind==="large"?96:80);
+        expect(done.action_attempts[0]).toMatchObject({requested_delivery:"foreground",observed_delivery:"foreground",outcome:"delivered"});
+      }else{
+        expect(["timed_out","stopped"]).toContain(done.outcome);expect(clicks).toBe(0);expect(hit).toBeUndefined();
+        if(delayed){expect(done.phase).toBe("send");expect(done.outcome).toBe("stopped");}
+      }
+    }
+  }finally{
+    try{await r.closeAll();off();}finally{
+      const owned=child as ChildProcess|undefined;
+      if(owned?.pid&&owned.exitCode===null&&owned.signalCode===null){const exit=once(owned,"exit",{signal:AbortSignal.timeout(5000)});owned.kill();await exit;}
+      await rm(cwd,{recursive:true,force:true,maxRetries:5});
+    }
+  }
+},90000);

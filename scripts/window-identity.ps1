@@ -70,6 +70,19 @@ public static class PiWindowIdentity {
         return g.focus.ToInt64().ToString()+":"+last.tick.ToString();
     }
 
+    // No activation. Return only a local focus/input epoch for an already active window.
+    [DllImport("user32.dll")] static extern short GetAsyncKeyState(int key);
+    public static string ActiveProof(IntPtr root,uint pid) {
+        var g=new GUI();g.size=Marshal.SizeOf(g);
+        var last=new Last();last.size=(uint)Marshal.SizeOf(last);
+        uint focusPid;
+        if(root!=GetForegroundWindow() || !GetGUIThreadInfo(0,ref g) || g.active!=root || g.focus==IntPtr.Zero ||
+           GetAncestor(g.focus,2)!=root || GetWindowThreadProcessId(g.focus,out focusPid)==0 || focusPid!=pid ||
+           g.menu!=IntPtr.Zero || g.capture!=IntPtr.Zero || g.move!=IntPtr.Zero || !GetLastInputInfo(ref last))return null;
+        foreach(int key in new int[]{1,2,4,5,6,16,17,18,27,91,92})if(GetAsyncKeyState(key)<0)return null;
+        return root==GetForegroundWindow() ? g.focus.ToInt64().ToString()+":"+last.tick.ToString() : null;
+    }
+
     // For local UIA flows only. No titles, content or other window ids leave this check.
     private delegate bool Visit(IntPtr h, IntPtr state);
     [DllImport("user32.dll")] private static extern bool EnumWindows(Visit visit, IntPtr state);
@@ -125,6 +138,10 @@ try {
             }
             if ($request.flow -eq $true) {
                 $reply.flow_ready = $null -ne $identity -and [PiWindowIdentity]::FlowReady($hwnd, $owner) -and ([PiWindowIdentity]::GetProp($hwnd, $key).ToInt64() -eq $value)
+                if ($reply.flow_ready -and $request.active -eq $true -and !$request.create) {
+                    $reply.active = [PiWindowIdentity]::ActiveProof($hwnd, $owner)
+                    $reply.flow_ready = [PiWindowIdentity]::GetProp($hwnd, $key).ToInt64() -eq $value
+                }
             }
             [Console]::WriteLine(($reply | ConvertTo-Json -Compress))
         } catch {

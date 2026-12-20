@@ -4,6 +4,7 @@ import { StringEnum } from "./string-enum.ts";
 import { flowParameters } from "./window-flow.ts";
 import { draftParameters } from "./verified-draft.ts";
 import { outputParameters } from "./output-watch.ts";
+import { visionParameters } from "./visual-shape.ts";
 import { actionDeliveryModes, actionOutcomes, actionRoutes } from "./action-attempt.ts";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { ComputerRequestError, LOCAL_MACHINE, refKind, type ComputerResources, type InputPlan, type InputPoint } from "./computer-resources.ts";
@@ -764,15 +765,31 @@ export function registerComputerTools(pi: ExtensionAPI, resources: ComputerResou
     },
   });
   if (resources.fast) pi.registerTool({
+    ...common, name: "computer_vision", label: "Visual candidates", parameters: visionParameters,
+    annotations: {readOnlyHint:true, destructiveHint:false, openWorldHint:false},
+    description: "Find distinctive, flat, filled controls with contrasting inner marks in a bounded part of the current image. CPU only; no new capture, UI tree, OCR or input. Not semantic labels or permission. Copy only x,y,width,height from one distinctive box plus the same within into a shape rule.",
+    async execute(_id, params, signal, _update, ctx) {
+      try {
+        const r = await resources.vision(params, ctx.cwd, signal);
+        const rows = r.candidates.map(c => `${c.x},${c.y} ${c.width}x${c.height} ${c.fill} ink=${c.ink_percent}% ${c.distinctive ? "distinctive" : "ambiguous"}`);
+        const text = [`${r.candidates.length} pixel candidates in ${r.elapsed_ms} ms. Image pixels, not screen coordinates. No input.`, ...rows].join("\n");
+        return {content:[{type:"text" as const,text}],details:r,structuredContent:JSON.parse(JSON.stringify({...r,text,outcome:"observed",effect:"not-applied"})) as JsonValue};
+      } catch {
+        const text = "Visual discovery refused. Use a current claimed local image or disposable page frame, and a smaller opaque region with margins.";
+        return {content:[{type:"text" as const,text}],details:{},structuredContent:{outcome:"refused",effect:"not-applied",text},isError:true};
+      }
+    },
+  });
+  if (resources.fast) pi.registerTool({
     ...common, name: "computer_flow", label: "Window flow", annotations: inputAnnotations,
-    description: "Run a verified plan on a local session-opened Windows window or disposable page. Choose steps for controls, visual for guarded pixels (search_px to relocate), or observe for a read-only event monitor. Use run or start then wait by id. Low-risk actions only. Stop on incomplete results; never replay a prefix.",
+    description: "Run a verified plan on a local session-opened Windows window or disposable page. Choose steps for controls, visual for guarded pixels (search_px to relocate, shape with within for a computer_vision candidate), or observe for a read-only event monitor. Use run or start then wait by id. Low-risk actions only. Stop on incomplete results; never replay a prefix.",
     parameters: flowParameters,
     async execute(_id, params, signal, _update, ctx) {
       try {
         const r = await resources.flow(params, ctx.cwd, signal);
         const running = r.outcome === "running", verified = r.outcome === "verified";
         const observing = r.backend === "monitor" || r.backend === "page-monitor";
-        const effect = observing ? "not-applied" : verified ? "applied" : running || r.action_attempts.some(a => a.outcome !== "refused") ? "unknown" : "not-applied";
+        const effect = observing || (!running && !r.action_attempts.length) ? "not-applied" : verified ? "applied" : running || r.action_attempts.some(a => a.outcome !== "refused") ? "unknown" : "not-applied";
         const prefix = r.action_attempts.map(a => `${a.step + 1}:${a.operation}=${a.outcome}`).join(", ");
         const label = { native: "Windows", visual: "Windows visual", browser: "Browser", "page-visual": "Browser visual",
           monitor:"Windows monitor", "page-monitor":"Browser monitor" }[r.backend];

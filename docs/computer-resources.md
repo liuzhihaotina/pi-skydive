@@ -212,6 +212,29 @@ Example trigger in a previously inspected, non-sensitive chart:
 
 The CPU matcher tries integer translations, not resizing, semantic identification or motion prediction. On scaling artifacts it checks marginal pixel differences with a small smoothing kernel; the centre must match without smoothing. Competing matches, a flat template or a search beyond the work budget never grant input. The same centre must recur for the required consecutive frames. A new dispatch frame must confirm that position and the application guards. Relocated input expires after a 250 ms admission budget (native: from final capture request; browser: from screenshot return). A lost or moving target is not chased during input. Use ordinary control identities instead when available.
 
+#### Find and reacquire a drawn surface (fast trial)
+
+Use `computer_vision` only when no reliable control identity exists. It inspects **cached raw pixels**, not a new screen capture, UI tree, page text, OCR service or model. It reports candidate rectangles, estimated fill and mark coverage, not names, meaning, clickability or authorization. Start from an explicit `image` observation of a claimed local Windows window or `frame:<id>` from `page-image` of a local disposable browser. The search must be opaque, inside the image, 24–2048 pixels per side and at most 1,048,576 pixels in total. Allow a margin of at least two pixels around each surface. Complex or crowded images can be rejected. Example for the temporary chart only:
+
+```json
+{"observation":"computer:local/o2ab","within":{"x":12,"y":80,"width":736,"height":220}}
+```
+
+For a **read-only** `computer_flow` wait, choose one visually understood distinctive candidate. Copy only its `x,y,width,height`, and add `match:"shape"`, the same `within` and optionally `min_shift_px`. Do not copy diagnostic fields or give `search_px`, `percent` or `tolerance` on this rule. The original box must be rediscovered uniquely. Example (replace all measurements on a real image):
+
+```json
+{"action":"run","observation":"computer:local/o2ab","stable":3,"visual":{"steps":[{"action":"wait","expect":{"match":"shape","x":57,"y":143,"width":64,"height":64,"within":{"x":12,"y":80,"width":736,"height":220},"min_shift_px":120}}]}}
+```
+
+For a single, independently authorized non-sensitive click, put this rule in `when` instead. Provide a **fixed** independent high-contrast anchor and fixed colour postcondition outside the entire search region (at least 90% coverage, tolerance at most 24). No arbitrary point, keyboard step or following input. `location.x,y` in the receipt are the stable **centre**, never an input ref. Re-read after a wait or relocation before any new action.
+
+```json
+{"action":"run","observation":"computer:local/o2ab","stable":3,"timeout_ms":4000,"visual":{"active":true,"anchor":{"x":22,"y":22,"width":46,"height":28},"steps":[{"action":"click","when":{"match":"shape","x":57,"y":143,"width":64,"height":64,"within":{"x":12,"y":80,"width":736,"height":220},"min_shift_px":120},"expect":{"x":630,"y":326,"width":60,"height":24,"match":"#32CD32"}}]}}
+```
+
+- **Omit `active`** on the web and for background operation. On Windows the optional `active:true` requests real foreground pointer input, only when explicitly authorized, in one `run` lasting at most five seconds. Only a session-opened, claimed, already active local window with stable keyboard focus and a current native capture can qualify. The controller never focuses another window to make it qualify. A last-input epoch change before dispatch, a held modifier, popup or missing focus proof stops input. Do not use it to retry a background action. Never use it for messaging, installation, credential, permission, payment, deletion, overwrite or other sensitive decisions.
+- The CPU detector uses bounded connected regions, a filled rim and a contrast-normalized 24×24 internal mark. It targets opaque, nearly flat 20–256 pixel surfaces with a uniform 3×3 centre. It admits moderate uniform rescaling (0.7–1.5×), small tint variations and translation within the specified region. Duplicate or near-tied marks stop the plan. A raw target patch must stay identical for the required frames and a fresh final check, with the same 250 ms admission budget as relocation. No optical flow, semantic interpretation or trajectory prediction. Similarity cannot prove identity or exclude a race after the last frame. For pure translations of detailed icons, the older `same` search may work better.
+
 #### Read-only background event memory
 
 Use `computer_flow` with **one** of `observe`, `visual`, or `steps`. `observe` takes a fresh native `image` observation or a disposable browser `frame:<id>`. It never sends input. `start` acknowledges only after the first validated sample or a terminal failure; check `outcome` and `timeline.first_frame_ms`. While it runs, do independent work, then `wait` or `cancel` in this turn. Windows uses a separate capture driver without a UI walk. The browser uses the frame-bound page worker. These monitors reserve their target window. After a monitor or a relocation flow, Read the window again (image/full or DOM/page-image as appropriate) before input. Event coordinates and old frames are never input authority.

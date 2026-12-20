@@ -253,6 +253,15 @@ export class McpDriver implements Driver {
     return current === identity && !this.inputStopped ? proof : undefined;
   }
 
+  /** Focus plus last input epoch: never activate a window or accept a PID alone. */
+  async activeProof(target: WindowTarget, identity: string): Promise<string | undefined> {
+    if (this.sourceDomain || this.inputStopped || !this.windowIdentity) return;
+    let proof: string | undefined;
+    const current = await this.windowIdentity.identify(target, false, undefined, true, undefined,
+      { active:true, accept: value => { proof = value; } });
+    return current === identity && !this.inputStopped ? proof : undefined;
+  }
+
   /** A guarded identity check never creates a marker or falls back to a PID-only test. */
   async flowWindowReady(target: WindowTarget, identity: string): Promise<boolean> {
     return !this.sourceDomain && !this.inputStopped && !!this.windowIdentity &&

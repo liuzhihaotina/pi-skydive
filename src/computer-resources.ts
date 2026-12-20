@@ -12,7 +12,8 @@ import { NativeFlow } from "./native-flow.ts";
 import { draftRequest, type DraftReceipt } from "./verified-draft.ts";
 import { nativeWriter } from "./auto-draft.ts";
 import { OutputWatches, outputRequest, type OutputReceipt } from "./output-watch.ts";
-import { captureLayout, PixelMatcher, VisualFlow } from "./visual-flow.ts";
+import { captureLayout, movesTarget, PixelMatcher, VisualFlow } from "./visual-flow.ts";
+import { detectShapes, visionRequest, type VisionReport } from "./visual-shape.ts";
 import { RegionObserver } from "./visual-memory.ts";
 import type { PageFrame } from "./web-geometry.ts";
 import { checkedName, type ProcessHealth } from "./machine-host.ts";
@@ -1331,6 +1332,45 @@ export class ComputerResources {
     return result;
   }
 
+  /** Read the cached raw pixels only. Candidate boxes are advice, not refs, tokens or new input authority. */
+  async vision(raw: unknown, cwd: string, signal?: AbortSignal): Promise<VisionReport> {
+    if (!this.fast) throw new ComputerRequestError("Visual discovery needs the fast trial.");
+    const started = performance.now(), epoch = this.flowEpoch, mode = this.getMode();
+    const { observation, within } = visionRequest(raw);
+    const local = this.local;
+    if (!local || signal?.aborted) throw new ComputerRequestError("Read a local window first.");
+    let png: Buffer, window: string, valid: () => boolean;
+    if (observation.startsWith("frame:")) {
+      const id = observation.slice(6), kept = this.visualFrames.get(id);
+      if (!kept) throw new ComputerRequestError("Read the disposable page with page-image first.");
+      window = kept.window; png = kept.png;
+      valid = () => this.visualFrames.get(id) === kept && local.canReadPageFrame(window);
+    } else {
+      const address = this.address(observation);
+      if (address.kind !== "observation" || address.hint) throw new ComputerRequestError("Use the observation from an image Read.");
+      const view = this.snapshot(address.ref);
+      if (!view.target.window_ref || !view.displayedImage) throw new ComputerRequestError("Explicit image only; no full/UI or display views.");
+      window = view.target.window_ref;
+      const frame = local.windowFrame(window);
+      if (!frame || frame.observation_id !== address.ref) throw new ComputerRequestError("No current window image.");
+      png = frame.png;
+      valid = () => this.grantsAuthority(address) && local.windowFrame(window) === frame && local.holdsObservation(window,address.ref) && local.canReadReceipt(window);
+    }
+    const { session } = await this.route(cwd, {window_ref:window}, signal);
+    const check = () => {
+      if (epoch !== this.flowEpoch || mode !== this.getMode() || local !== this.local || session !== local || !valid() || signal?.aborted || this.flows.busy(window))
+        throw new ComputerRequestError("Image, claim or permission changed during visual discovery.");
+      this.checkFresh(window);
+    };
+    check();
+    const frame = await decodeFrame(png);
+    check();
+    const candidates = detectShapes(frame, within);
+    if (!await local.visualSourceCurrent(window)) throw new ComputerRequestError("Window lifetime changed during discovery.");
+    check();
+    return { width:frame.width, height:frame.height, within, candidates, elapsed_ms:Math.round(performance.now()-started) };
+  }
+
   /** Only a current local observation authorizes its own kind of flow. No backend fallback. */
   async flow(raw: unknown, cwd: string, signal?: AbortSignal): Promise<FlowReceipt> {
     if (!this.fast) throw new ComputerRequestError("Window flows need the fast trial.");
@@ -1357,7 +1397,7 @@ export class ComputerResources {
         matcher.remember(origin);
         check(); this.checkFresh(window);
         id = this.flows.start(window, origin, request.pixelPlan, (tick, stop) => session.visualPageTick(window, mode, stop, { matcher, tick }), signal, "page-visual");
-        if (request.visual.steps.some(s => s.when?.search_px || s.expect.search_px)) this.needsRead.add(window);
+        if (movesTarget(request.visual)) this.needsRead.add(window);
       }
       this.retireWindow(window);
       return this.flows.control(id, request.action === "run" ? "wait" : "observe" in request ? "armed" : "status", signal);
@@ -1395,7 +1435,7 @@ export class ComputerResources {
         throw new ComputerRequestError("Visual observation or permission expired. Read again.");
       id = this.flows.start(window, address.ref, request.pixelPlan, (tick, stop) =>
         session.nativeFlowTick(window, consume(), mode, stop, { visual, tick }), signal, "visual");
-      if (request.visual.steps.some(s => s.when?.search_px || s.expect.search_px)) this.needsRead.add(window);
+      if (movesTarget(request.visual)) this.needsRead.add(window);
     } else {
       const revision = browser ? snapshot.result.details.dom?.flowRevision : address.ref;
       if (!revision) throw new ComputerRequestError("Read the current page of a local disposable browser first.");

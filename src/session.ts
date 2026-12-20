@@ -126,6 +126,7 @@ export interface Driver {
   identity(target: WindowTarget, create: boolean, signal?: AbortSignal, report?: (hint: PopupHint) => void): Promise<string | undefined>;
   /** A guarded lifetime check for the one enabled, visible top-level window of a local app. */
   flowWindowReady?(target: WindowTarget, identity: string): Promise<boolean>;
+  activeProof?(target: WindowTarget, identity: string): Promise<string | undefined>;
   draftProof?(target: WindowTarget, identity: string, expected: string, bounds: ScreenRect, kind?: "plain" | "multiline" | "rich"): Promise<string | undefined>;
   /**
    * A second driver process on the same desktop for captures that run while this one acts: a driver answers one call
@@ -2003,23 +2004,33 @@ export class ComputerSession {
       const admitted = () => allowed() && performance.now() < freshUntil;
       if (!entry || !admitted() || entry.observation?.id !== first || entry.observation?.pixelsOnly || entry.dom)
         return { state: "stop", reason: "Window permission, identity or observation changed." };
+      const active = visual && task.tick.step.active === true;
+      const confirm = async () => active && admitted() && task.visual.acceptsActive(
+        await this.driver.activeProof?.(entry.target, entry.identity), task.tick.phase === "verify") && admitted();
       try {
+        if (active && !await confirm()) return {state:"stop", reason:"Foreground, focus or user input changed. No activation requested."};
         // Let a pending lifetime check drain on cancel. Visual decisions use the same cap and the raw,
         // unannotated image, without acquiring an accessibility tree or changing the user's point space.
         const options: UiCaptureOptions = visual ? { granularity: "image", ...task.visual.size, guides: { grid:false, action:false } } : { granularity: "ui" };
         if (task.tick.locked) freshUntil = Math.min(deadline, performance.now() + 250);
         const sample = await this.capture(entry, undefined, undefined, options, true, false,
           Math.max(1, Math.min(5000, Math.floor(deadline - performance.now()))));
+        if (task.tick.locked && performance.now() >= freshUntil) return { state:"stop", reason:"Final visual sample expired. No input sent." };
         if (!admitted() || sample.details.status !== "observed") return { state: "stop", reason: "No current authorized window sample." };
         if (!await this.driver.flowWindowReady?.(entry.target, entry.identity) || !admitted())
           return { state: "stop", reason: "Window hidden, changed, closed or another window appeared." };
         const next = visual ? await task.visual.sample(sample, entry.frame, task.tick) : task.ui.sample(sample, task.tick);
         if (!("action" in next)) return next;
         if (!admitted()) return { state: "stop", reason: "Stopped before dispatch." };
-        const result = await this.actionWork(next.action, signal, admitted)();
+        if (active && (next.action.action !== "click" || !task.tick.locked || !task.tick.step.when?.within ||
+            next.action.delivery_mode !== "foreground" || !entry.observation?.captureId || !await confirm()))
+          return { state:"stop", reason:"Active click no longer authorized." };
+        const result = await this.actionWork(next.action, signal, admitted, active ? confirm : undefined)();
         const attempt = result.details.action_attempts?.[0];
         if (result.details.status === "refused") return { state: "stop", attempt, reason: "Native driver refused the requested operation." };
-        if (result.details.status !== "delivered" || !allowed() || (visual ? attempt?.observed_delivery !== "background" : attempt?.observed_route !== "native_uia"))
+        if (result.details.status !== "delivered" || !allowed() || (active && (attempt?.observed_route !== "native_input" ||
+            result.details.action_attempts?.length !== 1 || attempt.operation !== "click")) ||
+            (visual ? attempt?.observed_delivery !== (active ? "foreground" : "background") : attempt?.observed_route !== "native_uia"))
           return { state: "unknown", attempt, reason: "Native input may have reached the control." };
         return { state: "sent", attempt };
       } finally {
@@ -2085,6 +2096,21 @@ export class ComputerSession {
       if (signal.aborted || !this.inputAllowed(entry)) return { state: "unknown", reason: "Observation or input interrupted." };
       return result;
     });
+  }
+
+  /** Let a pending lifetime check drain even on cancellation. No UI walk or new capture. */
+  visualSourceCurrent(ref: string): Promise<boolean> {
+    return this.queue<boolean>(async () => {
+      const entry = await this.current(ref);
+      return !!entry && (entry.web ? this.canReadPageFrame(ref) : this.canReadReceipt(ref));
+    });
+  }
+
+  /** A private frame is useful only while that local browser and its permission are still current. */
+  canReadPageFrame(ref: string): boolean {
+    const entry = this.entries.get(ref);
+    return !!entry?.owned && !!entry.web && !entry.pendingApproval && !this.driver.inputStopped && !this.driver.sourceDomain &&
+      !this.scope.launchedOnly && this.inputAllowed(entry) && (!this.driver.windowClaims || this.claims.has(entry.target.window_id));
   }
 
   /** Whether this window is a browser this session opened or attached, whose pages Playwright drives. */

@@ -8,7 +8,7 @@ import { browserAttempt, nativeAttempt, type ActionAttempt } from "./action-atte
 import { validateWait, type UiCondition } from "./ui-conditions.ts";
 import { validateWebAction, type WebAction } from "./web-browser.ts";
 import { visualSchema, visualSteps, type VisualSpec, type VisualStep } from "./visual-flow.ts";
-import type { Location } from "./visual-locator.ts";
+import { sameLocation, type Location } from "./visual-locator.ts";
 import { appendEvent, newTimeline, observeSchema, type EventDetail, type ObserveSpec, type RegionEvent, type Timeline } from "./visual-memory.ts";
 
 // A plan names controls, never coordinates, snapshot-local refs, page code or arbitrary keyboard shortcuts.
@@ -35,7 +35,7 @@ export const flowParameters = Type.Object({
   id: Type.Optional(Type.String({ minLength: 1, maxLength: 64, description: "status/wait/cancel: the job id returned by start." })),
 }, { additionalProperties: false });
 export type FlowRequest = Static<typeof flowParameters>;
-interface Scheduled { action?: WebAction;
+interface Scheduled { action?: WebAction; active?: true;
   /** An adjacent native snapshot already passed readiness. Dispatch always samples again. */
   readyHint?: boolean }
 interface Step extends Scheduled { before: UiCondition[]; expect: UiCondition }
@@ -65,6 +65,8 @@ export function flowRequest(raw: unknown): { id: string; action: "status" | "wai
   }
   if (p.visual) {
     const visual = structuredClone(p.visual);
+    if (visual.active && (p.action !== "run" || p.observation.startsWith("frame:") || (p.timeout_ms ?? 5000)>5000))
+      throw Error("An active click is Windows only, synchronous run, at most 5000 ms.");
     if (p.stable === 1) throw Error("Visual checks need at least two consecutive matches.");
     return { action: p.action, observation: p.observation, visual, pixelPlan: { steps: visualSteps(visual),
       timeout: p.timeout_ms ?? 5000, interval: p.interval_ms ?? 60, stable: p.stable ?? 2 } };
@@ -180,7 +182,7 @@ export class WindowFlows {
           const sending = r.phase === "send";
           const frame = r.backend === "page-visual" ? revision : undefined;
           const attempt = !sending ? undefined : r.backend === "visual"
-            ? nativeAttempt(r.verified_steps, step.action?.action === "click" ? "click" : "press_key", { delivery_mode:"background" })
+            ? nativeAttempt(r.verified_steps, step.action?.action === "click" ? "click" : "press_key", { delivery_mode:step.active ? "foreground" : "background" })
             : r.backend === "native" ? nativeAttempt(r.verified_steps, "semantic_action", {})
             : { ...browserAttempt(step.action!, frame, "unknown"), step: r.verified_steps };
           if (attempt) r.action_attempts.push(attempt); else r.samples++;
@@ -194,7 +196,7 @@ export class WindowFlows {
               job.arm(); job.arm = undefined;
             }
             for (const event of reply.events ?? []) note(event);
-            if (reply.location && (!locked || locked.x !== reply.location.x || locked.y !== reply.location.y))
+            if (reply.location && !sameLocation(locked, reply.location))
               note({kind:locked ? "moving" : "located", ...reply.location});
             if (reply.state === "pending" && locked) note({kind:"lost"});
             if (reply.state === "matched" && !matches && !reply.location && !reply.events) note({kind:"ready"});
@@ -210,15 +212,15 @@ export class WindowFlows {
           if (sending) {
             if (reply.state !== "sent") return stop("unknown", "Unexpected dispatch result.");
             if (r.backend === "browser" || r.backend === "page-visual") Object.assign(attempt!, browserAttempt(step.action!, frame, "delivered"), { step: r.verified_steps });
-            else if (attempt?.outcome !== "delivered" || (r.backend === "visual" ? attempt.observed_delivery !== "background" : attempt.observed_route !== "native_uia"))
-              return stop("unknown", "No confirmed background dispatch.");
+            else if (attempt?.outcome !== "delivered" || (r.backend === "visual" ? attempt.observed_delivery !== (step.active ? "foreground" : "background") : attempt.observed_route !== "native_uia"))
+              return stop("unknown", "No confirmed dispatch on the requested route.");
             r.phase = "verify"; matches = 0; locked = undefined;
             continue;
           }
           if (expired()) return;
           if (reply.state !== "matched" && reply.state !== "pending") return stop("unknown", "Invalid observation.");
           // A moving candidate is not a stable target, even if the template matches every frame.
-          if (locked?.x !== reply.location?.x || locked?.y !== reply.location?.y) matches = 0;
+          if (!sameLocation(locked, reply.location)) matches = 0;
           locked = reply.state === "matched" ? reply.location : undefined;
           matches = reply.state === "matched" ? matches + 1 : 0;
           if (matches >= plan.stable) {

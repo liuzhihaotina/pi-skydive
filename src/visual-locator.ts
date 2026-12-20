@@ -1,6 +1,9 @@
 import type { PixelBox, PixelFrame } from "./pixel-diff.ts";
 
-export interface Location { x: number; y: number }
+export interface Location { x: number; y: number; width?: number; height?: number; fill?: string; revision?: number }
+/** A stationary centre alone is not a stable pose while a surface is resizing or changing colour. */
+export const sameLocation = (a?: Location, b?: Location) => a?.x === b?.x && a?.y === b?.y &&
+  a?.width === b?.width && a?.height === b?.height && a?.fill === b?.fill && a?.revision === b?.revision;
 export interface SearchRule extends PixelBox { search_px?: number; min_shift_px?: number; tolerance?: number; percent?: number }
 export type LocationResult = { kind: "found"; point: Location } | { kind: "missing" } | { kind: "ambiguous" } | { kind: "budget" };
 
