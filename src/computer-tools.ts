@@ -2,6 +2,8 @@ import type { JsonValue } from "@earendil-works/pi-ai";
 import { Type, type Static } from "typebox";
 import { StringEnum } from "./string-enum.ts";
 import { flowParameters } from "./window-flow.ts";
+import { draftParameters } from "./verified-draft.ts";
+import { outputParameters } from "./output-watch.ts";
 import { actionDeliveryModes, actionOutcomes, actionRoutes } from "./action-attempt.ts";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { ComputerRequestError, LOCAL_MACHINE, refKind, type ComputerResources, type InputPlan, type InputPoint } from "./computer-resources.ts";
@@ -702,6 +704,43 @@ export function registerComputerTools(pi: ExtensionAPI, resources: ComputerResou
   };
   const aimed = (args: Record<string, unknown>) => args.target !== undefined ? String(args.target) : args.x !== undefined ? `${args.x},${args.y}` : "";
   const inputAnnotations = { readOnlyHint: false, destructiveHint: true, openWorldHint: true };
+  if (resources.fast) pi.registerTool({
+    ...common, name: "computer_draft", label: "Verified Windows draft", annotations: inputAnnotations,
+    description: "Verify exact single-line text in a claimed local Windows Edit. check is read-only. For session-opened plain edits only: fill replaces the whole field via UIA, type uses focused empty Win32 Edit, repair allows one targeted correction of confirmed omissions. No submit, clipboard or credentials.",
+    parameters: draftParameters,
+    async execute(_id, params, signal, _update, ctx) {
+      try {
+        const r = await resources.draft(params, ctx.cwd, signal);
+        const text = `Draft ${r.outcome}: ${r.observed_units ?? "?"}/${r.expected_units} UTF-16 units, ${r.samples} samples, ${r.action_attempts.length} dispatch records, ${r.elapsed_ms} ms. ` +
+          (r.first_difference !== undefined ? `First difference at offset ${r.first_difference}. ` : "") +
+          (r.repaired ? "One omission correction verified. " : "") + (r.reason ?? "Value verified. Nothing submitted. Read again before input.");
+        return { content: [{type:"text" as const,text}], details:r, structuredContent:JSON.parse(JSON.stringify({...r,text})) as JsonValue,
+          ...(r.outcome === "verified" ? {} : {isError:true}) };
+      } catch {
+        const text = "Draft not admitted. Use a fresh UI observation, unique writable Edit and the required ownership. No submit or automatic fallback.";
+        return {content:[{type:"text" as const,text}],details:{},isError:true,structuredContent:{outcome:"refused",effect:"not-applied",text}};
+      }
+    },
+  });
+  if (resources.fast) pi.registerTool({
+    ...common, name: "computer_result", label: "Watch Windows output", annotations: {readOnlyHint:true,openWorldHint:true},
+    description: "Before one authorized action, start a read-only watch for both a NEW workspace file with literal markers and a new visible Windows completion label. Wait by id in the same turn. File ready alone is provisional. Never submits or retries.",
+    parameters: outputParameters,
+    async execute(_id,params,signal,_update,ctx) {
+      try {
+        const r = await resources.output(params,ctx.cwd,signal);
+        const text = `Output ${r.id}: ${r.outcome}, ${r.elapsed_ms} ms; file ready=${r.file_ready}, UI ready=${r.ui_ready}. ` +
+          (r.file_ready_ms !== undefined ? `First stable file +${r.file_ready_ms} ms. ` : "") +
+          (r.ui_ready_ms !== undefined ? `First stable label +${r.ui_ready_ms} ms. ` : "") +
+          (r.reason ?? (r.outcome === "running" ? "Armed, read-only. Use wait by id." : "Both checks matched. Verify facts independently."));
+        return {content:[{type:"text" as const,text}],details:r,structuredContent:{...r,effect:"not-applied",text},
+          ...(["running","verified"].includes(r.outcome)?{}:{isError:true})};
+      } catch {
+        const text = "Output watch unavailable. Check job id or a current claimed UI baseline, a new relative file and a specific label.";
+        return {content:[{type:"text" as const,text}],details:{},structuredContent:{outcome:"refused",effect:"not-applied",text},isError:true};
+      }
+    },
+  });
   if (resources.fast) pi.registerTool({
     ...common, name: "computer_popup", label: "Windows popup", annotations: inputAnnotations,
     description: "Inspect a foreground Windows dialog missing from an app screenshot. Only for an intended local .docx: arm before one authorized file open, then resolve the ticket in this turn. Only WPS Office / Just once. No default changes or generic confirmations. Desktop-wide permission only.",

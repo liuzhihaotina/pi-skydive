@@ -34,6 +34,11 @@ For a series of actions, use `computer_session` to begin on the host machine bef
 - Put several known steps into one Codemode script that checks each receipt and stops at a refusal or an unknown outcome.
 - Each input call returns after its change list: about 0.2 s on a light page, up to 2 s on a heavy animated one. Against a moving target, send the whole manoeuvre as one `computer_timeline` planned from a measured motion model, not as a loop of short calls.
 
+### Exact drafts and independent output signals (fast trial)
+
+- On a local Windows `ui` or `full` observation, use `computer_draft` with its observation address, Edit hint as `target` and exact final `text`. Prefer `fill` **only when authorized to replace the whole value** of an ordinary writable Edit in a session-opened, claimed app. `type` batches text only into an independently proven focused empty Win32 Edit. Optional `repair:true` permits one absolute correction of a stable omission; never use with sensitive fields. No clipboard, Enter or submit. Existing desktop-wide claimed windows support `check` only. On refusal, mismatch, cancellation or uncertainty, stop and read again, never retry automatically.
+- When an operation creates one known new file in the local workspace, use `computer_result start` before the authorized action, with a current Windows UI observation, relative filename, required literal `contains` markers and a unique `ui` completion label. Wait for `armed_ms` in a running receipt. Then perform the intended action **once**, do independent work, and call `computer_result wait` by id within this turn. A file-ready timestamp is provisional. `verified` confirms both conditions, not the truth of the output. Do not use this to inspect private files or to authorize another action.
+
 ### External Windows dialogs (fast trial)
 
 A system picker may have no title and may be absent from both the application image and the window list. A foreground hint is not authorization. In desktop-wide mode use `computer_popup` with `action:"inspect"` before deciding; do not send blind Enter/Escape or trigger third-party screenshot shortcuts. In Safe mode do not reach outside the owned window.

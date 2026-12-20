@@ -23,6 +23,46 @@ public static class PiWindowIdentity {
         return name.ToString() == "#32770" || GetWindow(front, 4) == hwnd ? "dialog" : null;
     }
 
+    // Guard an explicitly requested batch type or correction. A missing UIA Value is not proof
+    // of an empty field. Only standard unmasked Win32 Edit controls expose this independent check.
+    [StructLayout(LayoutKind.Sequential)] struct GUI {
+        public int size,flags; public IntPtr active,focus,capture,menu,move,caret; public int l,t,r,b;
+    }
+    [DllImport("user32.dll")] static extern bool GetGUIThreadInfo(uint id,ref GUI info);
+    [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr h,uint mode);
+    [DllImport("user32.dll",EntryPoint="GetWindowLongW")] static extern int GetStyle(IntPtr h,int index);
+    [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern IntPtr SendMessageTimeout(IntPtr h,uint msg,IntPtr count,System.Text.StringBuilder text,uint flags,uint timeout,out IntPtr result);
+    [StructLayout(LayoutKind.Sequential)] struct Last { public uint size, tick; }
+    [DllImport("user32.dll")] static extern bool GetLastInputInfo(ref Last info);
+    [StructLayout(LayoutKind.Sequential)] struct Rect { public int left,top,right,bottom; }
+    [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h,out Rect rect);
+    [DllImport("user32.dll")] static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+    public static string Draft(IntPtr root,uint pid,string expected,int x,int y,int width,int height) {
+        GUI g=new GUI();g.size=Marshal.SizeOf(g);
+        if(expected==null || expected.Length>1000 || root!=GetForegroundWindow() || !GetGUIThreadInfo(0,ref g) ||
+            g.active!=root || g.focus==IntPtr.Zero || g.capture!=IntPtr.Zero || g.menu!=IntPtr.Zero || g.move!=IntPtr.Zero ||
+            GetAncestor(g.focus,2)!=root || !IsWindowVisible(g.focus) || !IsWindowEnabled(g.focus)) return null;
+        uint p;var name=new System.Text.StringBuilder(256);
+        if(GetWindowThreadProcessId(g.focus,out p)==0 || p!=pid || GetClassName(g.focus,name,256)==0 ||
+           !(name.ToString()=="Edit" || name.ToString().StartsWith("WindowsForms10.EDIT.",StringComparison.Ordinal)))return null;
+        // UIA frames are physical pixels. Scope DPI awareness to this private peer thread.
+        var previous=SetThreadDpiAwarenessContext(new IntPtr(-4));
+        if(previous==IntPtr.Zero)return null;
+        try {
+            Rect r;
+            if(!GetWindowRect(g.focus,out r) || r.left!=x || r.top!=y || r.right-x!=width || r.bottom-y!=height)return null;
+        } finally { SetThreadDpiAwarenessContext(previous); }
+        int style=GetStyle(g.focus,-16);
+        if(style==0 || (style & (0x20 | 0x800))!=0)return null; // password or read-only
+        var text=new System.Text.StringBuilder(1002);IntPtr result;
+        if(SendMessageTimeout(g.focus,13,new IntPtr(text.Capacity),text,2,100,out result)==IntPtr.Zero ||
+           result.ToInt64()!=expected.Length || text.ToString()!=expected || root!=GetForegroundWindow())return null;
+        var last=new Last();last.size=(uint)Marshal.SizeOf(last);
+        var focused=g.focus;
+        if(!GetLastInputInfo(ref last) || !GetGUIThreadInfo(0,ref g) || g.focus!=focused || g.active!=root)return null;
+        return g.focus.ToInt64().ToString()+":"+last.tick.ToString();
+    }
+
     // For local UIA flows only. No titles, content or other window ids leave this check.
     private delegate bool Visit(IntPtr h, IntPtr state);
     [DllImport("user32.dll")] private static extern bool EnumWindows(Visit visit, IntPtr state);
@@ -68,6 +108,11 @@ try {
                 if ($value -ne 0) { $identity = $key + ':' + $owner + ':' + $value }
             }
             $reply = @{ identity = $identity }
+            if ($null -ne $request.draft -and $null -ne $identity -and !$request.create) {
+                $b = $request.bounds
+                $reply.draft = [PiWindowIdentity]::Draft($hwnd, $owner, [string]$request.draft, $b.x, $b.y, $b.width, $b.height)
+                if ([PiWindowIdentity]::GetProp($hwnd, $key).ToInt64() -ne $value) { $reply.draft = $null }
+            }
             if ($request.popup_hint -eq $true -and $null -ne $identity) {
                 $reply.popup_hint = [PiWindowIdentity]::PopupHint($hwnd)
             }

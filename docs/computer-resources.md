@@ -88,6 +88,28 @@ A frame click is only for that action; keep using locators for nearby DOM contro
 - Playwright Extension — installed by the user; attaching waits up to 2 minutes for "Allow & select".
 - VS Code's integrated browser — through `/computer-setup vscode-bridge` and a full VS Code restart.
 
+### Verified drafts and output watches (fast trial, local Windows)
+
+`computer_draft` operates on an Edit **hint and its current observation**, never on screen coordinates. For example, after a `ui` or `full` read:
+
+```json
+{"action":"fill","observation":"computer:local/o1","target":"1:b","text":"WPS E2E | 中文输入验证 662212"}
+```
+
+- `fill` is explicit permission to replace the entire named field via ValuePattern. It is not append. `type` requires a focused empty standard Win32 Edit, independently checked by HWND, physical bounds and exact control text; it uses one foreground `type_text` request with `delay_ms:0`. Neither path uses the clipboard, presses Enter, submits nor switches the input method. These writes are restricted to already claimed, session-opened local Windows windows, with a complete UIA tree, non-sensitive writable plain Edit and unique AutomationId. Browser pages use their own tools. Rich Electron editors and document canvases are **not** equivalent to plain Edits.
+- Only `type` accepts `repair:true`. After proven foreground delivery, three identical nonempty strict-subsequence values and a fresh same-value check may allow a **single** targeted absolute SetValue. The last input tick, focused child, layout, permissions, observation and lifetime are checked again at admission. Unknown input, interference, a new popup, insertion, substitution, rearrangement, missing value or refusal never triggers a repair. Success requires two new exact reads. A provider may independently transform text; verification measures the control value, not a saved document.
+- `check` is read-only and may also verify a claimed existing window when desktop-wide access is already allowed. Single line, 1–1000 UTF-16 units. Comparisons preserve spaces, punctuation and Unicode composition. No field contents in the receipt. On mismatch it reports lengths and the zero-based first differing UTF-16 offset. `verified` is not permission to submit. Read again after this operation.
+
+`computer_result` is a separate **read-only observer** for an intended new artifact and an independent completion label:
+
+```json
+{"action":"start","observation":"computer:local/o2","file":"report.html","contains":["48/60","80%"],"ui":{"role":"Text","label":"Report ready","test_id":"JobState"},"timeout_ms":60000}
+```
+
+Start on a fresh claimed local `ui`/`full` window read **before** the action. It arms only if the output and label are initially absent. The companion driver's private UI reads do not consume the primary input observation. Only after receiving `running` and `armed_ms`, perform the separately authorized action once. Use `{"action":"wait","id":"<id>"}` in this turn, not a model polling loop. `status` is provisional; `cancel` stops the observer, not the application. Other actions do not become authorized by the watch. The agent turn ending, human stop, lost claim, changed layout, revoked access or timeout prevents successful completion.
+
+Specify an **existing directory** under the current workspace and one **new** relative `.html`, `.json`, `.txt`, `.csv` or `.md` file (UTF-8, up to 2 MiB). No recursive scans, overwrites, links or wildcards. File events and narrow polling check required markers, a closing HTML tag or valid JSON when applicable, and stable file metadata. `file_ready_ms` and `ui_ready_ms` are first times since watch start, not application start; readiness can be revoked. A unique visible Text, Button or StatusBar label must match on two samples. `prefix:true` accepts only an additional time such as `已完成 33s`. The file is rechecked at the joint verdict. Verify numeric claims and meaning separately. Limit three watches, one per window, 1–120 s each. No automatic discovery of random output directories.
+
 ### Windows system popups (fast trial, native Windows host only)
 
 An application image can look unchanged while the shell displays an untitled foreground dialog. A local desktop-wide window overview can flag a possible `open_with` or `dialog` on its existing post-capture identity check. The hint is advisory: it is neither a window reference nor evidence of which task caused it. `computer_popup` with `{"action":"inspect"}` independently checks the foreground without sending input. It does not dump other windows, switch focus or take a desktop screenshot. A Windows picker is not owned by the launching application. Safe mode, other desktops and remote drivers cannot use this tool.

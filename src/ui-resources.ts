@@ -76,6 +76,8 @@ function structural(e: Record<string, unknown>): Partial<UiElement> {
   if (e.checked === "on" || e.checked === "off" || e.checked === "mixed") out.checked = e.checked;
   for (const key of ["expanded", "offscreen", "focused", "password", "read_only", "required", "actionable", "in_web_content"] as const)
     if (typeof e[key] === "boolean") out[key] = e[key] as boolean;
+  // Windows CUA reports is_password, while some adapters use password. A positive flag always wins.
+  if (typeof e.is_password === "boolean") out.password = e.is_password || out.password === true;
   const range = e.range as { value?: unknown; min?: unknown; max?: unknown } | undefined;
   if (range && [range.value, range.min, range.max].every(Number.isFinite)) out.range = { value: range.value as number, min: range.min as number, max: range.max as number };
   return out;
@@ -89,7 +91,7 @@ export function createUiResource(state: Record<string, unknown>, window: string,
   const elements: UiElement[] = rows.map((e, i) => ({
     hint: elementHint(serial, i), element_token: e.element_token as string,
     index: index(e.element_index), parent_hint: aliases.get(e.parent_index) ?? null,
-    role: text(e.role), name: text(e.label), value: text(e.value),
+    role: text(e.role), name: text(e.label), value: e.password === true || e.is_password === true ? null : text(e.value),
     text_truncated: [e.label, e.value].some(v => typeof v === "string" && v.length > 1024),
     enabled: bool(e.enabled), selected: bool(e.selected), depth: index(e.depth),
     actions: (Array.isArray(e.actions) ? e.actions : []).filter((a): a is string => typeof a === "string").slice(0, 32),

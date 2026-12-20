@@ -23,6 +23,8 @@ import { browserAttempt, nativeAttempt, type ActionAttempt } from "./action-atte
 import type { FlowReply, FlowTick } from "./window-flow.ts";
 import type { NativeFlow } from "./native-flow.ts";
 import { WindowsPopups, type PopupRequest, type PopupReceipt } from "./windows-popup.ts";
+import type { VerifiedDraft, DraftReceipt } from "./verified-draft.ts";
+import { outputUi, type OutputProbe, type OutputStart } from "./output-watch.ts";
 import { captureLayout, type PixelMatcher, type VisualFlow, type VisualStep } from "./visual-flow.ts";
 import type { RegionObserver } from "./visual-memory.ts";
 import { isDeepStrictEqual } from "node:util";
@@ -122,6 +124,7 @@ export interface Driver {
   identity(target: WindowTarget, create: boolean, signal?: AbortSignal, report?: (hint: PopupHint) => void): Promise<string | undefined>;
   /** A guarded lifetime check for the one enabled, visible top-level window of a local app. */
   flowWindowReady?(target: WindowTarget, identity: string): Promise<boolean>;
+  draftProof?(target: WindowTarget, identity: string, expected: string, bounds: ScreenRect): Promise<string | undefined>;
   /**
    * A second driver process on the same desktop for captures that run while this one acts: a driver answers one call
    * at a time, so a capture sent during a long drag would wait for its end. Absent where only one connection exists.
@@ -1857,6 +1860,66 @@ export class ComputerSession {
       !!this.driver.windowClaims && this.claims.has(entry.target.window_id) && (visual || !!this.driver.semanticActions) && !!this.driver.flowWindowReady;
   }
 
+  /** An existing user window can supply read-only evidence under desktop-wide permission, not draft writes. */
+  canReadReceipt(ref: string): boolean {
+    const e = this.entries.get(ref);
+    return !!e && !e.web && !e.pendingApproval && this.platform === "windows" && !this.driver.sourceDomain &&
+      !this.scope.launchedOnly && !this.driver.inputStopped && this.inputAllowed(e) && !!this.driver.windowClaims &&
+      this.claims.has(e.target.window_id) && !!this.driver.flowWindowReady;
+  }
+
+  /** Separate driver: a long result watch must never spend the caller's input capture or element tokens. */
+  outputProbe(ref: string, first: string, mode: ComputerMode, expected: OutputStart["ui"], initial: ComputerResult): OutputProbe {
+    const entry = this.entries.get(ref), state = initial.details.state;
+    const allowed = () => this.getMode() === mode && this.entries.get(ref) === entry && this.canReadReceipt(ref);
+    if (!entry || !state || !allowed() || entry.observation?.id !== first || entry.observation.pixelsOnly || entry.dom ||
+        initial.details.popup_hint || outputUi(state, entry.target, expected, state)) throw Error("Missing, stale or already satisfied UI baseline.");
+    // Do not retain the original UI tree, screenshots or text in the job.
+    const baseline = { window_title: state.window_title, window_bounds: state.window_bounds, virtual_desktop: state.virtual_desktop };
+    let reader: Driver | undefined, previous: unknown;
+    const guard = (signal: AbortSignal, opening: boolean) => this.queue(async () => {
+      if (signal.aborted || !allowed() || (opening && entry.observation?.id !== first) ||
+          !await this.driver.flowWindowReady?.(entry.target, entry.identity) || !allowed() || signal.aborted) throw Error("Output source unavailable.");
+    });
+    return { allowed, sample: async (signal, opening) => {
+      await guard(signal, opening);
+      reader ??= this.driver.companion?.();
+      if (!reader || reader === this.driver || reader.inputStopped || reader.sourceDomain) throw Error("No independent local UI reader.");
+      const result = await reader.call("get_window_state", { ...entry.target, include_screenshot: false, max_elements: 500, max_depth: 36, timeout_ms: 2500 }, signal);
+      const sample = result.structuredContent;
+      if (reader.inputStopped || result.isError || !sample || sample.snapshot_id === previous || sample.status === "refused" ||
+          sample.effect === "refused" || result.content.some(c => c.type === "image")) throw Error("No fresh UI sample.");
+      await guard(signal, opening); previous = sample.snapshot_id;
+      return outputUi(sample, entry.target, expected, baseline);
+    }, close: async () => { if (reader && reader !== this.driver) await reader.close(); } };
+  }
+
+  verifiedDraft(ref: string, first: string, mode: ComputerMode, draft: VerifiedDraft, readOnly: boolean, signal: AbortSignal): Promise<DraftReceipt> {
+    return this.queue<DraftReceipt>(async () => {
+      const entry = this.entries.get(ref);
+      const allowed = () => !signal.aborted && this.getMode() === mode && entry === this.entries.get(ref) &&
+        (readOnly ? this.canReadReceipt(ref) : this.canFlowNative(ref));
+      if (!entry || !allowed() || entry.observation?.id !== first || entry.observation.pixelsOnly || entry.dom)
+        throw Error("Draft observation or permission changed before admission.");
+      try {
+        return await draft.run({ signal, allowed,
+          sample: async () => {
+            const view = await this.capture(entry, undefined, undefined, { granularity: "ui", max_depth: 36, max_elements: 500 }, true, false, 2500);
+            if (!allowed() || !await this.driver.flowWindowReady?.(entry.target, entry.identity)) throw Error("Draft window not ready.");
+            return view;
+          },
+          proof: async (value, bounds) => allowed() ? this.driver.draftProof?.(entry.target, entry.identity, value, bounds) : undefined,
+          dispatch: (action, confirm) => {
+            if (readOnly || !allowed()) throw Error("No draft input authority.");
+            return this.actionWork(action, signal, allowed, confirm)();
+          },
+        });
+      } finally {
+        entry.observation = undefined; entry.frame = undefined; entry.detail = undefined; entry.windowState = undefined;
+      }
+    });
+  }
+
   /** A read-only monitor uses the companion driver, never an input capture, recording or UI walk.
    * Short identity checks share the session queue; image acquisition and processing do not. */
   async monitorTick(ref: string, first: string | undefined, mode: ComputerMode, observer: RegionObserver,
@@ -2549,7 +2612,7 @@ export class ComputerSession {
     return this.queue(this.actionWork(action, signal));
   }
   /** The usual admission and receipt path, also runnable from a flow that already holds the session queue. */
-  private actionWork(action: Action, signal?: AbortSignal, flowAllowed?: () => boolean): () => Promise<ComputerResult> {
+  private actionWork(action: Action, signal?: AbortSignal, flowAllowed?: () => boolean, confirm?: () => Promise<boolean>): () => Promise<ComputerResult> {
     return async () => {
       if (signal?.aborted) return this.result("refused", "Cancelled before action dispatch.");
       const moved = await this.refreshZone(signal);
@@ -2665,7 +2728,8 @@ export class ComputerSession {
             let highlight = await notifyWindowObserver(this.observer, entry.target, entry.identity, observed.bounds, signal, mark, undefined, activityAction, undefined, typedText);
             if (signal?.aborted) return finish(this.result("refused", "Cancelled during action mark; input was not dispatched."), "Cancelled during action mark.");
             if (!this.inputAllowed(entry)) return finish(this.denied(entry.ref), "Permission revoked during action mark.");
-            if (flowAllowed && (!flowAllowed() || !await this.driver.flowWindowReady?.(entry.target, entry.identity) || !flowAllowed()))
+            if (flowAllowed && (!flowAllowed() || !await this.driver.flowWindowReady?.(entry.target, entry.identity) ||
+                !flowAllowed() || (confirm && (!await confirm() || !flowAllowed()))))
               return finish(this.result("refused", "Window or permission changed during flow admission."), "Flow stopped before dispatch.");
             if (batch && performance.now() - started >= SEQUENCE_ELAPSED_MS) return finish(this.result("refused", "Sequence time budget reached."), `${SEQUENCE_ELAPSED_MS / 60000} min elapsed budget reached during admission; no more steps dispatched.`);
             // Input may change the page, so the window's DOM snapshot retires with its native capture.

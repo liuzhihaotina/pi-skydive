@@ -9,6 +9,8 @@ import { parseComputerViews } from "./computer-views.ts";
 import { WindowFlows, flowRequest, type FlowReceipt } from "./window-flow.ts";
 import { popupRequest, type PopupReceipt } from "./windows-popup.ts";
 import { NativeFlow } from "./native-flow.ts";
+import { VerifiedDraft, draftRequest, type DraftReceipt } from "./verified-draft.ts";
+import { OutputWatches, outputRequest, type OutputReceipt } from "./output-watch.ts";
 import { captureLayout, PixelMatcher, VisualFlow } from "./visual-flow.ts";
 import { RegionObserver } from "./visual-memory.ts";
 import type { PageFrame } from "./web-geometry.ts";
@@ -383,6 +385,8 @@ export class ComputerResources {
   private readonly sandboxWork = new Map<string, { summary: string; startedAt: number }>();
 
   private readonly flows = new WindowFlows();
+  private readonly drafts = new Map<string, AbortController>();
+  private readonly outputs = new OutputWatches();
   /** A monitor or relocation flow spends its grounding Read. Events never authorize coordinates or keys. */
   private readonly needsRead = new Set<string>();
   private checkFresh(ref: string) {
@@ -394,7 +398,8 @@ export class ComputerResources {
   cancelFlows(clear = false) {
     this.flowEpoch++; // Invalidate a start still resolving the observation's owner.
     this.local?.cancelPopups();
-    return this.flows.cancelAll(clear);
+    for (const draft of this.drafts.values()) draft.abort();
+    return Promise.all([this.flows.cancelAll(clear), this.outputs.cancelAll(clear)]).then(() => {});
   }
 
   /** Current resources, not the native runtime itself, hold the agent awake. */
@@ -402,7 +407,7 @@ export class ComputerResources {
     const sessions = new Set([this.local, ...[...this.machines.values()].map(item => item.session),
       ...[...this.sandboxes.values()].map(item => item.session), ...this.closingSessions]);
     const sandboxes = [...this.sandboxWork.values()].map(work => ({ kind: "computer" as const, ...work, state: "open" as const, wakes: false as const }));
-    return [...sandboxes, ...this.flows.pending(), ...[...sessions].flatMap(session => session?.pendingBrowsers() ?? [])];
+    return [...sandboxes, ...this.flows.pending(), ...this.outputs.pending(), ...[...sessions].flatMap(session => session?.pendingBrowsers() ?? [])];
   }
   /** Started remote machines by name. The local machine is the session getSession returns. */
   private readonly machines = new Map<string, OpenedMachine>();
@@ -579,7 +584,7 @@ export class ComputerResources {
   /** The owner of a window, or of one machine's display. */
   private async route(cwd: string, target: ObservationTarget, signal?: AbortSignal): Promise<Owner> {
     if (target.window_ref !== undefined) {
-      if (this.flows.busy(target.window_ref)) throw new ComputerRequestError("This window is running a window flow. Wait or cancel it before using the window.");
+      if (this.flows.busy(target.window_ref) || this.drafts.has(target.window_ref)) throw new ComputerRequestError("This window is running a window flow. Wait or cancel it before using the window.");
       return this.owner(cwd, session => session.hasWindow(target.window_ref), "Unknown or closed window reference. Search computer:machine/<name>/windows again.");
     }
     // That machine's session refuses a display reference it did not list, after its own mode check, without native work.
@@ -1263,6 +1268,43 @@ export class ComputerResources {
     const result = management ? await session.manageWindow(window, id, management, signal) : await session.restoreWindow(window, id, signal);
     return this.stamp(place, ComputerResources.watched(result, session.markWatches(window, String(action), started, performance.now())));
   }
+  /** Observe only a new output and a separate, stable completion label. Does not send or repeat the task. */
+  async output(raw: unknown, cwd: string, signal?: AbortSignal): Promise<OutputReceipt> {
+    if (!this.fast) throw new ComputerRequestError("Output monitoring needs the fast trial.");
+    const p = outputRequest(raw);
+    if (p.action !== "start") return this.outputs.control(p.id, p.action, signal);
+    const address = this.address(p.observation), epoch = this.flowEpoch, mode = this.getMode();
+    if (address.kind !== "observation" || address.hint) throw new ComputerRequestError("Give a current ui/full observation.");
+    const snapshot = this.snapshot(address.ref), window = snapshot.target.window_ref;
+    if (!window || !snapshot.result.details.ui || this.remoteWindow(window)) throw new ComputerRequestError("Read a local Windows window first.");
+    this.checkFresh(window);
+    const { session } = await this.route(cwd, snapshot.target, signal);
+    if (session !== this.local || epoch !== this.flowEpoch || mode !== this.getMode() || !this.grantsAuthority(address) || signal?.aborted)
+      throw new ComputerRequestError("Observation or permission expired.");
+    return this.outputs.start(window, cwd, p, session.outputProbe(window, address.ref, mode, p.ui, snapshot.result), signal);
+  }
+
+  /** Commit only a draft, never a message or form. Its private verification samples cannot ground later actions. */
+  async draft(raw: unknown, cwd: string, signal?: AbortSignal): Promise<DraftReceipt> {
+    if (!this.fast) throw new ComputerRequestError("Verified drafts need the fast trial.");
+    const p = draftRequest(raw), address = this.address(p.observation), epoch = this.flowEpoch, mode = this.getMode();
+    if (address.kind !== "observation" || address.hint) throw new ComputerRequestError("Give the UI observation address and a separate Edit ref.");
+    const snapshot = this.snapshot(address.ref), window = snapshot.target.window_ref;
+    if (!window || !snapshot.result.details.ui || this.remoteWindow(window)) throw new ComputerRequestError("Read a local Windows window with ui/full first.");
+    this.checkFresh(window);
+    const { session } = await this.route(cwd, snapshot.target, signal);
+    const readOnly = p.action === "check";
+    if (session !== this.local || signal?.aborted || epoch !== this.flowEpoch || mode !== this.getMode() || this.flows.busy(window) ||
+        this.drafts.has(window) || !this.grantsAuthority(address) || !(readOnly ? session.canReadReceipt(window) : session.canFlowNative(window)))
+      throw new ComputerRequestError("Need a fresh claimed window. Writing requires a session-opened Windows app.");
+    const draft = new VerifiedDraft(p, snapshot.result, session.windowTarget(window)!);
+    const controller = new AbortController();
+    this.drafts.set(window, controller); this.retireWindow(window);
+    const stop = AbortSignal.any([controller.signal, AbortSignal.timeout(10_000), ...(signal ? [signal] : [])]);
+    try { return await session.verifiedDraft(window, address.ref, mode, draft, readOnly, stop); }
+    finally { this.drafts.delete(window); }
+  }
+
   /** The system picker is not a child of the application, and often has no entry in list_windows. */
   async popup(raw: unknown, cwd: string, signal?: AbortSignal): Promise<PopupReceipt> {
     if (!this.fast || this.getMode() !== "yolo") throw new ComputerRequestError("External popups need desktop-wide permission in the fast trial. Respect Safe mode.");

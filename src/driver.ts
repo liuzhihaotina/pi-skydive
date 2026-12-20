@@ -243,6 +243,15 @@ export class McpDriver implements Driver {
     return this.windowIdentity?.identify(target, create, signal, false, this.sourceDomain || create ? undefined : report) ?? Promise.resolve(undefined);
   }
 
+  /** Read-only comparison inside the existing local lifetime peer. No text is returned. */
+  async draftProof(target: WindowTarget, identity: string, expected: string, bounds: import("./highlight-geometry.ts").ScreenRect): Promise<string | undefined> {
+    if (this.sourceDomain || this.inputStopped || !this.windowIdentity) return;
+    let proof: string | undefined;
+    const current = await this.windowIdentity.identify(target, false, undefined, true, undefined,
+      { expected, bounds, accept: value => { proof = value; } });
+    return current === identity && !this.inputStopped ? proof : undefined;
+  }
+
   /** A guarded identity check never creates a marker or falls back to a PID-only test. */
   async flowWindowReady(target: WindowTarget, identity: string): Promise<boolean> {
     return !this.sourceDomain && !this.inputStopped && !!this.windowIdentity &&
