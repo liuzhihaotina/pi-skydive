@@ -2531,9 +2531,14 @@ export class ComputerSession {
             const stopRefused = stopped && (state.status === "refused" || state.effect === "refused");
             // A real press at a point another window covers is refused by the driver before anything is pressed there.
             const covering = coveringWindow(nativeMessage);
-            const refused = stopRefused || state.status === "refused" || state.effect === "refused" || ["invalid_action_target", "invalid_arguments", "stale_element_token",
-              "conflicting_element_target", "background_unavailable", "background_occluded", "background_uipi_blocked", "key_hold_unavailable", "held_path_unavailable", "input_busy", "window_claimed"].includes(String(state.code));
-            const uncertain = native.isError || ["unknown", "partial"].includes(String(state.status)) || ["unknown", "partial"].includes(String(state.effect));
+            // A busy UIA pixel click can report background_unavailable with an unverifiable effect. Only a
+            // clean refusal (including older code-only receipts) permits a retry with the focus taken.
+            const backgroundFailure = state.code === "background_unavailable" || state.code === "background_occluded";
+            const refused = stopRefused || state.status === "refused" || state.effect === "refused" ||
+              (backgroundFailure && state.status === undefined && state.effect === undefined && state.attempted !== true && state.delivered !== true) ||
+              ["invalid_action_target", "invalid_arguments", "stale_element_token", "conflicting_element_target", "background_uipi_blocked",
+                "key_hold_unavailable", "held_path_unavailable", "input_busy", "window_claimed"].includes(String(state.code));
+            const uncertain = native.isError || backgroundFailure || ["unknown", "partial"].includes(String(state.status)) || ["unknown", "partial"].includes(String(state.effect));
             const inconsistent = !refused && !uncertain && (isSemanticAction(step.action) ? !semanticReceipt(step.action, state)
               : isPointerMove(step.action) ? delivery_mode !== "foreground" || !pointerReceipt(step, state)
               : isCoordinateScroll(step) && !scrollReceipt(step, state, delivery_mode ?? "background"));

@@ -589,6 +589,20 @@ test("a click on a ref goes through UI Automation only, and no pattern means inp
   expect(sent[1]).not.toHaveProperty("uia_only");
 });
 
+test("a busy UIA pixel click with an unverified effect is not retried in the foreground", async () => {
+  const f = await fixture("windows");
+  const view = await f.read(["image"]);
+  f.setOutcome({ isError: true, content: [{ type: "text", text: "UIA pixel click busy. The click effect is unknown." }],
+    structuredContent: { code: "background_unavailable", effect: "unverifiable", escalation: { recommended: "foreground" } } });
+  const result = await f.resources.input(f.window, cwd, clickPlan({ window: f.window.source, x: 100, y: 70 }));
+  expect(f.inputs()).toHaveLength(1);
+  expect(result.details.status).toBe("unknown");
+  expect(result.details.action_attempts).toMatchObject([{ requested_delivery: "background", outcome: "unknown", code: "background_unavailable" }]);
+  expect(computerEffect(result)).toBe("unknown");
+  expect(f.resources.grantsAuthority(view.observation)).toBe(false);
+  expect(result.details.successor?.observation_id).toBeDefined();
+});
+
 test("a window that refuses background input gets the action with the focus taken, and says so", async () => {
   const f = await fixture();
   let view = await f.read();
