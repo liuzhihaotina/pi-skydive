@@ -7,9 +7,9 @@ import type { MachineHost } from "../src/machine-host.ts";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { computerAction, deleteComputer, presentComputerResult } from "../src/provider.ts";
+import { computerAction, deleteComputer, presentComputerResult, readComputer } from "../src/provider.ts";
 import sharp from "sharp";
-import { ComputerSession, type ComputerMode, type Driver } from "../src/session.ts";
+import { ComputerSession, type ComputerMode, type ComputerResult, type Driver } from "../src/session.ts";
 
 const cwd = "/synthetic-computer-tools";
 const at = (source: string) => requireComputerAddress(source);
@@ -147,7 +147,7 @@ test("typed input refuses mismatched targets before anything reaches the machine
 });
 
 /** A Chrome window (pid 4100) attached to a fake Playwright worker that records page actions. */
-function browserFixture() {
+function browserFixture(fast = false) {
   const target = { pid: 4100, window_id: 77, title: "Page - Google Chrome", app_name: "chrome.exe" };
   const driver: Driver = {
     identity: vi.fn(async () => "life-77") as Driver["identity"], close: vi.fn(async () => {}),
@@ -161,7 +161,7 @@ function browserFixture() {
   const launch = vi.fn<WebLauncher>(async () => ({ browser,
     opened: { pid: target.pid, version: "155", url: "https://example.com", title: "Page", via: "cdp" } }));
   const session = new ComputerSession(driver, () => "yolo", undefined, undefined, launch);
-  const resources = new ComputerResources(async () => session, async () => session.close());
+  const resources = new ComputerResources(async () => session, async () => session.close(), undefined, undefined, undefined, fast);
   const window = async () => {
     const ref = ((await resources.search(at("computer:machine/local/windows"), cwd, "Chrome")).details.state!.windows as { window_ref: string }[])[0].window_ref;
     expect((await session.attachBrowser(ref)).details.status).toBe("delivered");
@@ -184,6 +184,55 @@ test("computer_browser runs a page action on the window and returns the page's n
   await expect(f.resources.browserAction(at("computer:machine/local"), cwd, { action: "reload" })).rejects.toThrow("computer_browser needs the window address");
   // Refused requests never reach Playwright.
   expect(f.page).toHaveBeenCalledTimes(1);
+});
+
+test("fast browser Read indexes controls; cached Read and Search still see the full current page", async () => {
+  const f = browserFixture(true), window = await f.window();
+  const snapshot = Array.from({ length: 260 }, (_, i) => `- link "Item ${i}" [ref=e${i + 1}]`).join("\n") +
+    '\n- searchbox "Video search" [ref=e301]\n- dialog "Choose an account" [ref=e302]\n- text: footer';
+  f.page.mockResolvedValue({ url: "https://example.com", title: "Test", snapshot, tabs: [], events: [] });
+  const read = await readComputer(f.resources, window.source, cwd, {}, false);
+  const index = read.content.find(c => c.type === "text")!.text;
+  expect(index).toContain("Page index");
+  expect(index).toContain('searchbox "Video search" [ref=e301]');
+  expect(index).toContain('dialog "Choose an account" [ref=e302]');
+  expect(index).not.toContain("Item 259");
+  const id = read.details.computer!.observation_id!, stored = at(`computer:observation/${id}`);
+  expect((await f.resources.search(stored, cwd, "Item 259")).details.dom?.snapshot).toContain("Item 259");
+  expect((await f.resources.read(stored, cwd))?.details.dom?.snapshot).toBe(snapshot);
+  expect(f.page).toHaveBeenCalledTimes(1);
+  const fresh = await f.resources.search(window, cwd, "item 25", 2);
+  expect(fresh.details.dom?.matches).toBe(11);
+  expect(fresh.details.dom?.snapshot.split("\n")).toHaveLength(2);
+  expect(f.resources.grantsAuthority(stored)).toBe(false);
+  expect(f.page).toHaveBeenCalledTimes(2);
+  const explicit = await readComputer(f.resources, window.source, cwd, { views: ["dom"] }, false);
+  expect(explicit.content.find(c => c.type === "text")!.text).toContain("Item 259");
+});
+
+test("fast evaluation preserves results and dialog warnings without dumping the page", () => {
+  const result = { content: [], details: { status: "delivered", mode: "safe", observation_id: "now",
+    dom: { active: "t1", url: "https://example.com/", title: "Test", snapshot: "- text: unrelated body", truncated: false,
+      evaluation: { value: "42" }, dialog: { type: "confirm", message: "Continue?" } } } } as unknown as ComputerResult;
+  const text = presentComputerResult(result, false, true);
+  expect(text).toContain("Evaluation result: 42");
+  expect(text).toContain('Dialog: confirm "Continue?"');
+  expect(text).not.toContain("unrelated body");
+  expect(presentComputerResult(result)).toContain("unrelated body");
+});
+
+test("fast page forms keep both attempts and the DOM diff without screenshots; pixel clicks still compare pixels", async () => {
+  const f = browserFixture(true), window = await f.window();
+  const png = (await sharp({ create: { width: 64, height: 64, channels: 3, background: "white" } }).png().toBuffer()).toString("base64");
+  const request = vi.fn(async () => ({ url: "https://example.com", title: "Test", png }));
+  (f.browser as unknown as { request: unknown }).request = request;
+  await f.resources.read(window, cwd);
+  const done = await f.resources.input(window, cwd, typePlan({ window: "x", target: "getByLabel('Find')", text: "demo", replace: true, submit: true }));
+  expect(done.details.action_attempts?.map(a => a.step)).toEqual([0, 1]);
+  expect(done.details.successor?.diff).toMatchObject({ kind: "dom", note: expect.stringContaining("DOM only") });
+  expect(request).not.toHaveBeenCalled();
+  await f.resources.input(window, cwd, clickPlan({ window: "x", x: 20, y: 20 }));
+  expect(request).toHaveBeenCalledTimes(2);
 });
 
 // LPT-928: a page action shows its visual change too, from Playwright screenshots of the page before and after it.

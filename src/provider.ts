@@ -63,8 +63,29 @@ export function computerEditRefusal(tool: "write" | "insert", input: Record<stri
   return `${tool === "write" ? "Write" : "Insert"} does not act on computer resources; nothing was sent. ${replacement ? `Use ${replacement}. ` : ""}Each operation has its own computer_* tool: tool_search loads them with "computer open window", "computer click hover drag scroll", "computer type press select timeline", "computer wait browser", "computer files clipboard record" or "computer view viewport".`;
 }
 
+/** A short index, never a replacement for the stored snapshot. Keep original ref-bearing lines and order. */
+function pageIndex(snapshot: string): string[] {
+  const rows = snapshot.split("\n");
+  if (Buffer.byteLength(snapshot) <= 3200) return rows;
+  const controls = /^\s*- (?:alertdialog|dialog|alert|status|searchbox|textbox|combobox|spinbutton|button|checkbox|radio|switch|slider|menuitem|tab|option)\b/;
+  const key = /^\s*- (?:alertdialog|dialog|alert|searchbox|textbox|combobox)\b/;
+  const content = /^\s*- (?:heading|link)\b/;
+  const selected = new Set<number>();
+  let bytes = 0;
+  for (const [pattern, budget] of [[key, 900], [controls, 1900], [content, 3200]] as const) {
+    for (let i = 0; i < rows.length; i++) {
+      if (selected.has(i) || !pattern.test(rows[i])) continue;
+      const cost = Buffer.byteLength(rows[i]) + 1;
+      if (bytes + cost > budget) continue;
+      selected.add(i); bytes += cost;
+    }
+  }
+  const preview = selected.size ? rows.filter((_, i) => selected.has(i)) : fittingLines(rows, 3200);
+  return [`Page index (${preview.length}/${rows.length} lines, partial). Search or Read this observation for omitted text and context.`, ...preview];
+}
+
 /** Present native resources without dumping provenance; full receipts remain in structured data. */
-export function presentComputerResult(result: ComputerResult, full = false): string {
+export function presentComputerResult(result: ComputerResult, full = false, compact = false): string {
   const d = result.details, state = d.state ?? {};
   // Every routed receipt names the machine (and sandbox) it ran on.
   const lines = [`Computer ${d.status} (${d.mode})${d.machine ? ` on ${d.machine}${d.sandbox ? `, sandbox ${d.sandbox}` : ""}` : ""}`];
@@ -124,7 +145,7 @@ export function presentComputerResult(result: ComputerResult, full = false): str
     // A browser page's last sample is a fresh snapshot: show it like a dom Read, so the next step needs no Read.
     if (d.dom) {
       if (d.dom.truncated) lines.push("Snapshot truncated; Read the window with dom:{\"target\":...,\"depth\":...} to narrow it.");
-      lines.push(...d.dom.snapshot.split("\n"));
+      lines.push(...(compact && !full ? pageIndex(d.dom.snapshot) : d.dom.snapshot.split("\n")));
     }
   } else if (d.dom) {
     if (d.status !== "observed") {
@@ -152,7 +173,10 @@ export function presentComputerResult(result: ComputerResult, full = false): str
     if (d.dom.matches !== undefined) lines.push(`Matching snapshot lines: ${d.dom.matches}`);
     if (d.dom.truncated) lines.push("Snapshot truncated; narrow it with dom:{\"target\":...,\"depth\":...}.");
     // With a successor, the compact change list replaces the full snapshot; Read the observation for all of it.
-    if (!d.successor) lines.push(...d.dom.snapshot.split("\n"));
+    if (!d.successor) {
+      if (compact && !full && dom.evaluation) lines.push("Snapshot omitted after evaluation. Read the observation for page content.");
+      else lines.push(...(compact && !full ? pageIndex(dom.snapshot) : dom.snapshot.split("\n")));
+    }
   } else if (d.ui) {
     lines.push(`UI: collected=${d.ui.collected}, complete=${d.ui.complete}, truncated=${d.ui.truncated || d.ui.projection_truncated}`);
     // A changes Read lists only the difference; the observation still holds, and Search finds, the whole UI.
@@ -394,7 +418,9 @@ export async function readComputer(resources: ComputerResources, source: string,
   const result = await resources.read(address, cwd, request.views, signal);
   const paged = request.offset !== undefined || request.limit !== undefined;
   // The agent sees this run's short addresses; the long ones stay in structured details.
-  let body = resources.shorten(result ? presentComputerResult(result, paged) : resources.descriptor(address));
+  // Explicit views, stored observations and paging remain lossless within the normal output limits.
+  const compact = resources.fast && address.kind === "window" && !request.views?.length && !paged;
+  let body = resources.shorten(result ? presentComputerResult(result, paged, compact) : resources.descriptor(address));
   const lines = body.split("\n"), offset = request.offset ?? 1;
   const start = offset < 0 ? Math.max(0, lines.length + offset) : Math.max(0, offset - 1);
   if (request.limit !== undefined && (!Number.isSafeInteger(request.limit) || request.limit < 0)) throw new ComputerRequestError("limit must be a nonnegative text line count.");
@@ -430,7 +456,7 @@ export async function computerAction(resources: ComputerResources, source: strin
     const effect = computerEffect(result);
     // Completion of the native request is separate from application-effect certainty.
     const ok = !result.isError && ["delivered", "observed", "closed"].includes(result.details.status);
-    const summary = resources.shorten(presentComputerResult(result));
+    const summary = resources.shorten(presentComputerResult(result, false, resources.fast && ok));
     // Images of an action result, such as before/after crops of its pixel change, follow the summary for the model.
     const images = result.content.filter((block): block is Extract<Content, { type: "image" }> => block.type === "image");
     return { source, summary, ...(images.length ? { images } : {}), data: { kind: "computer-action", ok,

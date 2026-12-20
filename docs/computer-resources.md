@@ -65,6 +65,8 @@ Native locators run over the UI Automation tree:
 
 ## Browser pages
 
+With the opt-in `PI_COMPUTER_USE_FAST=1` trial, a controlled browser window defaults to a partial page index instead of native pixels and UI. Use `{search}` on the window to refresh and return matching DOM lines (literal substring, default 12); use it on the observation to search the cached snapshot. Omitted text is not evidence of absence. Read `dom` for context, `page-image` for visuals or `full` for the native browser window. Targeted page clicks, form input and keys compare DOM without screenshots. A native `image` action can finish after two different changed samples, marked unsettled: check the expected state before continuing.
+
 Use snapshot refs or unique locators for page controls, and `computer_browser` for commands such as navigation and tab switching. For a visual target that no locator can operate, such as a drawn button inside a canvas, {read} the browser window with `views: ["page-image"]`. The image shows the page viewport without browser chrome, resized to at most 1280 pixels on the long edge. Click using its id and a point measured from its top left:
 ```js
 computer_click({ window, space: `frame:${id}`, x: 640, y: 400 })

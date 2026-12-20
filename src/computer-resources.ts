@@ -412,7 +412,8 @@ export class ComputerResources {
   }
   constructor(private readonly getSession: (cwd: string) => Promise<ComputerSession>,
     private readonly closeSession: () => Promise<ComputerResult>, private readonly openSandbox?: SandboxFactory,
-    private readonly startMachine?: MachineFactory, private readonly getMode: () => ComputerMode = () => "yolo") {}
+    private readonly startMachine?: MachineFactory, private readonly getMode: () => ComputerMode = () => "yolo",
+    readonly fast = process.env.PI_COMPUTER_USE_FAST === "1") {}
 
   private openHost(name: string): ComputerSession | undefined {
     return name === LOCAL_MACHINE ? this.local : this.machines.get(name)?.session;
@@ -799,6 +800,10 @@ export class ComputerResources {
 
   /** Acquire a requested native projection, or inspect one explicitly issued observation; the receipt names its machine. */
   async read(address: ComputerAddress, cwd: string, views?: readonly string[], signal?: AbortSignal): Promise<ComputerResult | undefined> {
+    // On controlled browsers the default input addresses the page. In the trial, default Read matches it.
+    // An explicit full/image/ui still means the native window, including the browser's own controls.
+    if (this.fast && address.kind === "window" && !views?.length && (await this.routeAddress(cwd, address, signal)).session.isBrowserWindow(address.ref))
+      views = ["dom"];
     const view = parseComputerViews(views);
     if (view.kind === "sequence") throw new ComputerRequestError("Read only looks; capture frames over time with computer_record action sequence.");
     const route = view.kind === "page-image" || view.kind === "dom" || this.isDomObservation(address) ||
@@ -1002,6 +1007,15 @@ export class ComputerResources {
   async search(address: ComputerAddress, cwd: string, query: string, limit?: number, signal?: AbortSignal): Promise<ComputerResult> {
     const discovery = address.kind === "machine" && (address.part === "windows" || address.part === "apps");
     if (discovery) await this.machineSession(cwd, address.ref, signal);
+    // A single fresh page search, retaining the complete snapshot for follow-up searches and refs.
+    if (this.fast && address.kind === "window") {
+      const { session } = await this.routeAddress(cwd, address, signal);
+      if (!session.isBrowserWindow(address.ref)) throw new ComputerRequestError("Search a native window's observation, not the window.");
+      const fresh = await this.read(address, cwd, ["dom"], signal);
+      if (!fresh) throw new ComputerRequestError("No current page snapshot. Read the browser window again.");
+      if (!fresh.details.observation_id || !fresh.details.dom) return fresh;
+      return this.stamp(this.place(address), await session.searchDom(address.ref, fresh.details.observation_id, query, limit ?? 12, signal));
+    }
     const result = await this.activity(address, this.place(address), "read", signal,
       () => this.searchAt(address, cwd, query, limit, signal), this.isDomObservation(address) ? "page" : "native", true,
       { eligible: discovery, connect: discovery });
@@ -1569,15 +1583,18 @@ export class ComputerResources {
     if (address.kind !== "observation") throw new ComputerRequestError("Input needs the observation address returned by a fresh window Read.");
     const snapshot = this.snapshot(address.ref);
     const window = snapshot.target.window_ref;
-    if (window && commandObject(value).target !== undefined && !snapshot.result.details.dom) {
+    const command = commandObject(value);
+    if (window && command.target !== undefined && !snapshot.result.details.dom) {
       if (address.hint !== undefined) throw new ComputerRequestError("Choose the ref or a locator target, not both.");
       this.retire(address.ref);
-      return this.locatorAction(window, await this.sessionFor(cwd, { window_ref: window }), commandObject(value), cwd, signal, { successor: true, explicit: false });
+      return this.locatorAction(window, await this.sessionFor(cwd, { window_ref: window }), command, cwd, signal, { successor: true, explicit: false });
     }
-    const focus = inputFocus(commandObject(value), snapshot.result.details.ui, address.hint);
+    const focus = inputFocus(command, snapshot.result.details.ui, address.hint);
     let follow = window ? await this.withFrame({ successor: true, explicit: false, ...(focus ? { focus } : {}), ...(viewport ? { viewport } : {}) }, window, address.ref, cwd) : undefined;
-    // A page action compares Playwright screenshots of the page, taken before and after it.
-    if (follow && window && snapshot.result.details.dom) {
+    // A targeted page control can report a DOM diff without two viewport screenshots. Keep visual feedback
+    // for points, canvas gestures, scrolling and untargeted keys. The worker still returns fresh refs.
+    const domOnly = this.fast && command.target !== undefined && ["click", "fill", "type", "press", "check", "uncheck", "select"].includes(String(command.action));
+    if (follow && window && snapshot.result.details.dom && !domOnly) {
       const page = await this.pageShot(follow.session!, window, address.ref, signal);
       if (page) follow = { ...follow, page };
     }
@@ -1653,6 +1670,8 @@ export class ComputerResources {
     const after = successor?.details;
     const diff = before.result.details.dom && after?.dom ? diffDom(before.result.details.dom, after.dom)
       : settled ?? (before.result.details.ui && after?.ui ? diffUi(before.result.details.ui, after.ui) : undefined);
+    if (diff?.kind === "dom" && this.fast && !follow.page)
+      diff.note = [diff.note, "DOM only; pixels not compared. Read page-image for visual state."].filter(Boolean).join(" ");
     if (diff && follow.page && after?.dom && after.observation_id) {
       const shot = await this.pageShot(session, window, after.observation_id, signal);
       if (shot) {
@@ -1717,7 +1736,11 @@ export class ComputerResources {
       }
       const steady = previous && compareCaptures(previous, current);
       if (steady && diffIsEmpty(steady)) break;
-      if (waited >= STEADY_MS) { diff.unsettled = true; break; }
+      // Don't chase a carousel or video for a second. Two different changed frames are not proof of
+      // stability: flag the result, keep the latest capture, and leave the no-change grace period intact.
+      if (waited >= STEADY_MS || (this.fast && options.granularity === "image" && previous && steady)) {
+        diff.unsettled = true; break;
+      }
       previous = current;
     }
     if (scope && diff?.pixels) diff.pixels.space = "viewport";

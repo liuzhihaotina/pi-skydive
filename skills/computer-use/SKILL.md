@@ -13,7 +13,7 @@ For a series of actions, use `computer_session` to begin on the host machine bef
 
 - Use a window the task already has. Open a new one only when the task needs it, and never repeat a launch whose outcome is unknown.
 - Other agents may work on the same desktop. Windows you open are yours. Claim any other window with `computer_window` action `claim` before you act in it, and `release` it when you are done. A `window_claimed` refusal names the agent that holds the window: leave that window alone.
-- Read the whole window before acting: the app, its dialogs, controls and layout, and where the task stops.
+- Identify the app, dialogs, task boundary and relevant controls before acting. Do not keep re-reading a whole page after every step. Use a full view if the context is ambiguous.
 - Duplicate labels are separate elements: tell them apart by parent, role, enabled state and bounds.
 - A minimized window can be read: the driver restores it invisibly for about half a second, captures it and minimizes it again, so the image is current, not the last visible frame. The Read names it as `minimized_capture`. A minimized window never paints on its own, so do not wait for its animation to advance; read it again for a new frame. A driver without this support refuses with its native reason; call `computer_window` `restore` first.
 - When the work must not touch the human's desktop, use a Windows Sandbox. Every agent on the machine works in the same one: each sees only the apps it starts there, windows may overlap, and input waits for its turn. If the `open_sandbox` result names a screen zone, keep your windows there; when the zone moves, the next action says so and sends nothing: Read the window again. Use an isolated session only for work without the pointer, since its desktop has no mouse.
@@ -22,6 +22,8 @@ For a series of actions, use `computer_session` to begin on the host machine bef
 ## Plan and act
 
 - Know the target, the expected effect and the stopping point before any input.
+- For browser searches, open the known public search URL directly when appropriate. Otherwise use one page field locator and `computer_type` with `replace:true, submit:true` for an authorized search. Check the result URL, tab or heading; do not send browser-page keys to the native toolbar. Use fresh DOM refs, not screenshots, for ordinary page controls. A verified result needs no second full Read.
+- For repeated steps on a known page, keep the Read, unique match, input and result check in one short Codemode script. Return only the matching labels and links or the reason for stopping. Skip unrelated recommendations, raw DOM dumps and screenshots. Use a cropped element or small viewport when pixels actually matter.
 - Choose the best route for this action. Use a dedicated command where it fits (`computer_select` `menu` or `checked`, `computer_browser` for tabs and navigation). Otherwise prefer a fresh ref or unique locator. Read again for stale refs; narrow duplicate matches by role, parent or state.
 - When no structured route can perform this action, use an appropriate point, key or gesture. For example, use a point to click a drawn button on a browser canvas, but use a locator for a nearby DOM button. Choose again for the next action, even in the same app.
 - Native input defaults to the background where supported. The tool can retry in the foreground on a known background refusal and reports that in the receipt. An empty change list is not a reason to repeat in the foreground.

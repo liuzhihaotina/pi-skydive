@@ -10,7 +10,7 @@ const address = requireComputerAddress;
 
 // LPT-914: every action reports what changed in the window, like Playwright MCP's incremental snapshots.
 // LPT-915: and how the window's pixels changed, with before/after crops of the changed area.
-async function fixture() {
+async function fixture(fast = false) {
   let count = 0, serial = 0;
   const dots: { x: number; y: number }[] = [];
   // The window paints one bar per count under the button and a dot wherever a pixel click lands on the canvas.
@@ -45,7 +45,7 @@ async function fixture() {
     }),
   };
   const session = new ComputerSession(driver, () => "yolo");
-  const resources = new ComputerResources(async () => session, async () => session.close());
+  const resources = new ComputerResources(async () => session, async () => session.close(), undefined, undefined, undefined, fast);
   const ref = ((await session.windows()).details.state!.windows as { window_ref: string }[])[0].window_ref;
   const window = computerSource("window", ref);
   const read = async (views = ["ui"]) => {
@@ -104,6 +104,31 @@ test("an image-only action compares fresh pixels without collecting a UI tree or
   expect(stored?.details.captured).toEqual({ image: true, ui: false });
   expect(stored?.details.ui).toBeUndefined();
   expect(f.resources.grantsAuthority(old.observation)).toBe(false);
+});
+
+test("fast image input marks changing pixels unsettled instead of waiting on the whole animation", async () => {
+  const f = await fixture(true);
+  const { observation } = await f.read(["image"]);
+  const call = vi.mocked(f.driver.call), original = call.getMockImplementation()!;
+  let samples = 0;
+  call.mockImplementation(async (name, args, signal) => {
+    if (name === "get_window_state") f.paint(50 + 10 * samples++, 150);
+    return original(name, args, signal);
+  });
+  const result = await f.resources.perform(observation, cwd, JSON.stringify({ action: "click", x: 300, y: 200 }));
+  expect(samples).toBe(2);
+  expect(result.details.successor?.diff).toMatchObject({ kind: "pixels", unsettled: true });
+  expect(presentComputerResult(result)).toContain("still changing");
+  expect(f.resources.grantsAuthority(observation)).toBe(false);
+});
+
+test("fast image input keeps the grace period for a delayed response", async () => {
+  const f = await fixture(true);
+  const { observation } = await f.read(["image"]);
+  const result = await f.resources.perform(observation, cwd, JSON.stringify({ action: "click", x: 300, y: 60 }));
+  expect(result.details.successor?.diff?.waited_ms).toBeGreaterThanOrEqual(300);
+  expect(result.details.successor?.diff?.unsettled).toBeUndefined();
+  expect(vi.mocked(f.driver.call).mock.calls.filter(([name]) => name === "click")).toHaveLength(1);
 });
 
 test("a missing image-only successor does not trigger a UI walk or replay the input", async () => {
