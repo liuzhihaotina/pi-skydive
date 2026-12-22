@@ -8,6 +8,7 @@ import {HumanStop} from "../src/human-stop.ts";
 import {DesktopTakeover} from "../src/desktop-takeover.ts";
 import {DesktopActivity} from "../src/desktop-activity.ts";
 import {VisualSettings} from "../src/native-visuals.ts";
+import {VisualHistory} from "../src/visual-history.ts";
 import {clickPlan,pressPlan,scrollPlan} from "../src/computer-tools.ts";
 
 const start={action:"start",observation:"computer:observation/o-demo"};
@@ -140,6 +141,24 @@ async function fixture(guarded=true,fast=true){
   return {cfg,human,cwd,driver,peer,r,win,observation,read,arm,scroll};
 }
 
+test.each(["ordinary","off","unguarded","not active","new view","release","stopped","mode","full","stale alias","viewport","popup","sense"])("history provenance is limited to current local SAFE image reads: %s",async kind=>{
+  const f=await fixture(kind!=="unguarded"),activity=new DesktopActivity(new VisualSettings(),()=>"chart",f.human);
+  try{
+    activity.attach({send:async()=>true});
+    if(kind!=="not active")await activity.begin("Read local chart");
+    f.driver.desktopActivity=activity;
+    f.r.history=new VisualHistory(kind==="off"?"off":"exact");
+    const v=(await f.r.read(f.win,f.cwd,kind==="full"?["full"]:kind==="sense"?["image","sense"]:["image"]))!.details;
+    if(kind==="new view")await f.read();
+    if(kind==="release")await f.r.claim(f.win,f.cwd,false);
+    if(kind==="mode")f.cfg.mode="yolo";
+    if(kind==="stopped")f.human.stop();
+    if(kind==="viewport")v.viewport={} as NonNullable<typeof v.viewport>;
+    if(kind==="popup")v.popup_hint={} as NonNullable<typeof v.popup_hint>;
+    const value=f.r.historyScope(kind==="stale alias"?"computer:retired":f.win.source,v);
+    expect(value).toBe(kind==="ordinary"?"window:"+v.window_ref:undefined);
+  }finally{await f.r.closeAll();}
+});
 test.each(["stop","new view","release","mode","activity","settle","changed","revoke"])("pace handoff binds the original SAFE image: %s",async kind=>{
   const f=await fixture(),activity=new DesktopActivity(new VisualSettings(),()=>"synthetic",f.human);
   activity.attach({send:async()=>true});await activity.begin("Check a local chart");

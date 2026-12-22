@@ -85,14 +85,14 @@ export function devIO(root:string):DevIO {
  * session and desktop are both idle. A watcher never sends source text or a
  * model prompt. The only internal message is a fixed, provenance-checked command. */
 export function registerDevRuntime(pi:ExtensionAPI,profile:DevProfile,features:ReturnType<typeof devFeatures>,
-    blocked:()=>boolean,io=devIO(profile.root),pace?:()=>boolean){
+    blocked:()=>boolean,io=devIO(profile.root),pace?:()=>boolean,history?:()=>import("./visual-history.ts").HistoryMode){
   const entry=path.join(profile.root,"src","index.ts");
   let ctx:ExtensionContext|undefined,unwatch:(()=>void)|undefined,checking:AbortController|undefined;
   let timer:NodeJS.Timeout|undefined,loaded="",approved="",revision=0,dirty=false,paused=!profile.watch,alive=false,sent=false;
   let state="starting";
   const idle=(c:ExtensionContext)=>alive && !paused && c.isIdle() && !c.hasPendingMessages() && !blocked() &&
     (c.mode!=="tui" || !c.ui.getEditorText().trim());
-  const status=()=>`Pi Skydive dev ${loaded || "unavailable"} · ${state} · fast=${features.fast} list=${features.list} workflow=${features.workflow} stream=${features.stream}${pace?` pace=${pace()?"on":"off"}`:""} · ${profile.root}`;
+  const status=()=>`Pi Skydive dev ${loaded || "unavailable"} · ${state} · fast=${features.fast} list=${features.list} workflow=${features.workflow} stream=${features.stream}${pace?` pace=${pace()?"on":"off"}`:""}${history?` history=${history()}`:""} · ${profile.root}`;
   const notify=(text:string,warn=false)=>{if(alive && ctx?.hasUI)ctx.ui.notify(text,warn?"warning":"info");};
   function halt(){
     alive=false;revision++;clearTimeout(timer);checking?.abort();checking=undefined;unwatch?.();unwatch=undefined;

@@ -48,6 +48,7 @@ export function registerStandaloneTools(pi: ExtensionAPI, resources: ComputerRes
     parameters: Type.Object({
       path: Type.String({ description: computerPathHelp(STANDALONE_TOOL_NAMES) }),
       ...(resources.pace?{next_step:Type.Optional(nextStep)}:{}),
+      ...(resources.history?{keep_image:Type.Optional(Type.Boolean({description:"Keep this screenshot in full in future model context. Use for evidence or comparisons. Does not store a new copy or grant input."}))}:{}),
       views: Type.Optional(Type.Array(Type.String(), { description: (resources.fast ? "Controlled browser default: page index. Explicit full reads native browser controls. Exception to use alone: pair image or page-image with sense to guard a planning pause on an eligible window.\n" : "") + computerViewsHelp(STANDALONE_TOOL_NAMES) })),
       offset: Type.Optional(Type.Integer({ description: "First text line of a stored observation, from 1; negative counts from the end." })),
       limit: Type.Optional(Type.Integer({ minimum: 0, description: "Maximum text lines from offset." })),
@@ -85,6 +86,12 @@ export function registerStandaloneTools(pi: ExtensionAPI, resources: ComputerRes
       const note = read.canonical.find(block => block.type === "text")?.text ?? "";
       const images = read.canonical.filter(block => block.type === "image").map(({ data, mimeType }) => ({ type: "image" as const, data, mimeType }));
       const [first] = images;
+      if(resources.history?.active && !("keep_image" in params && params.keep_image) && !read.isError && !signal?.aborted && view &&
+         !read.details.presentationTruncated && images.length===1 && params.offset===undefined && params.limit===undefined &&
+         params.views?.length===1 && params.views[0]===(view.page_frame?"page-image":"image")){
+        const scope=resources.historyScope(params.path,view);
+        if(scope)resources.history.capture(_id,scope,first);
+      }
       const value: JsonValue | undefined = first === undefined ? undefined : images.length === 1 ? { ...first, note } : { type: "images", note, images };
       return { content: read.content, details: read.details, ...(read.isError ? { isError: true } : {}), ...(value === undefined ? {} : { structuredContent: value }) };
     },

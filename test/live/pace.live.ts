@@ -7,11 +7,17 @@ import path from "node:path";
 import {fileURLToPath} from "node:url";
 import {setTimeout as sleep} from "node:timers/promises";
 import {expect,test} from "vitest";
+import {createHash} from "node:crypto";
+import {checkHistory} from "../fixtures/history-audit.ts";
 
 const enabled=process.platform==="win32" && process.env.LIVE_MACHINE==="local" && process.env.LIVE_PACE==="1";
 const full=process.env.LIVE_PACE_FULL==="1",browser=process.env.LIVE_PACE_EDGE==="1"?"msedge":"chrome";
 const wire=process.env.LIVE_PACE_WIRE??"completions";
-const images=process.env.LIVE_PACE_IMAGES==="1";
+const policy=process.env.LIVE_HISTORY;
+const dynamic=!!policy && process.env.LIVE_HISTORY_SCENE==="1";
+const images=!!policy || process.env.LIVE_PACE_IMAGES==="1";
+const samples=[1,1,2,3,4,4,5,6];
+const sha=(data:string)=>createHash("sha256").update(data).digest("hex");
 const chart=`<!doctype html><meta charset=utf-8><title>Local pace test</title>
 <style>body{margin:0;overflow:hidden}canvas{display:block}</style><canvas></canvas><script>
 const c=document.querySelector('canvas'),g=c.getContext('2d'),w=c.width=innerWidth,h=c.height=innerHeight;
@@ -20,12 +26,18 @@ const draw=green=>{g.fillStyle='#213040';g.fillRect(0,0,w,h);
   g.fillStyle='white';g.fillRect(.025*w,.03*h,.12*w,.08*h);g.fillStyle='black';g.fillRect(.025*w,.03*h,.06*w,.08*h);
   g.fillStyle=green?'#32CD32':'#f4f4f4';g.fillRect(.34*w,.34*h,.21*w,.15*h);
   g.fillStyle='#182028';g.font=Math.round(w*.028)+'px Segoe UI';g.textAlign='center';g.textBaseline='middle';g.fillText('Search',w*.445,h*.415)};
-draw(false);const pipe=new EventSource('/control');pipe.onmessage=e=>{draw(true);log('green');setTimeout(()=>{draw(false);log('restored')},470)};
+draw(false);const pipe=new EventSource('/control');pipe.onmessage=e=>{
+  if(/^frame[1-6]$/.test(e.data)){
+    draw(false);g.fillStyle='#fff';g.fillRect(40,112,144,62);g.fillStyle='#162128';g.fillText('Row '+e.data[5],112,143);
+    requestAnimationFrame(()=>requestAnimationFrame(()=>fetch('/ready/'+e.data)));
+    return;
+  }
+  draw(true);log('green');setTimeout(()=>{draw(false);log('restored')},470)};
 c.onmousedown=()=>log('down');c.onclick=e=>log(e.isTrusted && e.clientX>.34*w && e.clientX<.55*w && e.clientY>.34*h && e.clientY<.49*h?'hit':'bad');
 c.onwheel=c.onkeydown=()=>log('bad');</script>`;
 const close=`await tools.computer_session({action:'end'});await tools.computer_delete({path:'computer:session'});text('Closed');`;
 const target='computer:pacepanel';
-const cases=full?['ordinary','unmarked','off','scan','scan','off','off','scan','locate','list','click','wrong','budget','denied','mutate','stale','ordinary']:
+const cases=dynamic?samples.map(()=>'scan'):full?['ordinary','unmarked','off','scan','scan','off','off','scan','locate','list','click','wrong','budget','denied','mutate','stale','ordinary']:
   ['ordinary','scan','click','wrong','ordinary'];
 // Real Pi serializers, hooks, nested tools, local OCR and browser. A scripted
 // SSE reply exercises the wire format, not a model's planning or token speed.
@@ -52,13 +64,16 @@ function reply(res:ServerResponse,id:string,code?:string){
 
 test.skipIf(!enabled)("V21: one low effort visual decision, then the original effort, even on rejection",async()=>{
   const cwd=await mkdtemp(path.join(tmpdir(),'pi-pace-')),agent=path.join(cwd,'agent');
-  let client:RpcClient|undefined,opened=false,stop=false,control:(()=>void)|undefined,base='',kind='setup',seq=0,gates=0;
+  let client:RpcClient|undefined,opened=false,stop=false,control:((event?:string)=>void)|undefined,base='',kind='setup',seq=0,gates=0;
   let efforts:string[]=[],updates:string[][]=[],journal:string[]=[],seenResult=false,stepStart=0,stepEnd=0;
   // Count inline images at the loopback provider. Never log the body or the image.
-  let counts:number[]=[],bytes:number[]=[],sent=0;
+  let counts:number[]=[],bytes:number[]=[],sent=0,repeats:number[]=[],patches:number[]=[],first=0,ready='',saved:any[]=[];
+  const pins=new Set<string>(),latest=new Map<string,string>();
+  if(policy && !["off","exact","compact"].includes(policy))throw Error("Unknown history mode");
   const server=createServer(async(req,res)=>{
+    if(req.url?.startsWith('/ready/')){ready=req.url.slice(7);res.writeHead(204).end();return;}
     if(req.url==='/control'){
-      res.writeHead(200,{'Content-Type':'text/event-stream'});res.write(': active\n\n');control=()=>{res.write('data: change\n\n');};return;
+      res.writeHead(200,{'Content-Type':'text/event-stream'});res.write(': active\n\n');control=(event='change')=>{res.write('data: '+event+'\n\n');};return;
     }
     if(req.url?.startsWith('/record/')){journal.push(req.url.slice(8));res.writeHead(204).end();return;}
     if(req.url==='/v1/gate'){gates++;res.writeHead(kind==='denied'?403:kind==='mutate'?202:204).end();return;}
@@ -66,6 +81,9 @@ test.skipIf(!enabled)("V21: one low effort visual decision, then the original ef
       if(req.url==='/'){res.writeHead(200,{'Content-Type':'text/html;charset=utf-8'});res.end(chart);}else res.writeHead(204).end();return;
     }
     let data='';for await(const b of req)data+=b;
+    if(!efforts.length)first=performance.now();
+    repeats.push((data.match(/Skydive history: Earlier image identical/g)??[]).length);
+    patches.push((data.match(/Skydive history: OLD patch only/g)??[]).length);
     counts.push((data.match(/data:image\/(?:png|jpeg);base64,/g)??[]).length);
     bytes.push(Buffer.byteLength(data));
     const body=JSON.parse(data),messages=body.messages??body.input;
@@ -76,11 +94,13 @@ test.skipIf(!enabled)("V21: one low effort visual decision, then the original ef
       const o=await tools.computer_open({at:'computer:machine/local',browser:'${browser}',url:'${base}/'});
       if(o.outcome!=='observed'||!o.window)throw Error('No owned page');
       await tools.computer_window({window:o.window,action:'name',as:'pacepanel'});text('Ready');`:undefined);
-    if(kind==='close')return reply(res,id,n===1?close:undefined);
+    if(kind==='close'){if(policy && n===2)saved=messages;return reply(res,id,n===1?close:undefined);}
     if(kind==='ordinary')return reply(res,id);
     const action=kind==='click'||kind==='stale'?'click':kind==='locate'?'locate':kind==='list'||kind==='budget'?'list':'scan';
     if(n===1){
-      const request={path:target,views:action==='click'?['page-image','sense']:['page-image'],
+      const pin=dynamic && seq===6;
+      if(action==='click' || pin)pins.add(id);
+      const request={path:target,...(pin?{keep_image:true}:{}),views:action==='click'?['page-image','sense']:['page-image'],
         ...(kind==='unmarked'?{}:{next_step:action==='click'?{action,label:'Search'}:action==='list'?{action,limit:1,max_scrolls:0}:{action}})};
       return reply(res,id,`const shot=await tools.computer_read(${JSON.stringify(request)});
         const note=shot.note??'',frame=/frame:[a-zA-Z0-9_-]+/.exec(note),size=/Image: (\\d+)x(\\d+)/.exec(note),sensor=/Sense watching: ([a-f0-9-]+)/.exec(note);
@@ -93,6 +113,10 @@ test.skipIf(!enabled)("V21: one low effort visual decision, then the original ef
     if(n===2){
       const m=/PACE (\d+) (frame:[a-zA-Z0-9_-]+) (\d+) (\d+) ([a-z0-9-]+)/.exec(raw);
       if(!m || Number(m[1])!==seq)return reply(res,id);
+      if(policy){
+        const last=Array.from(data.matchAll(/data:image\/png;base64,([A-Za-z0-9+/=]+)/g)).at(-1);
+        if(last)latest.set('p'+seq+'x1',sha(last[1]));
+      }
       stepStart=performance.now();const observation=m[2],x=(v:number)=>Math.round(+m[3]*v),y=(v:number)=>Math.round(+m[4]*v);
       const within={x:x(.26),y:y(.22),width:x(.39),height:y(.42)};
       if(kind==='stale'){control?.();await sleep(1200);}
@@ -116,7 +140,7 @@ test.skipIf(!enabled)("V21: one low effort visual decision, then the original ef
     base=`http://127.0.0.1:${addr.port}`;
     const cli=process.env.PI_QUICK_CLI??path.join(path.dirname(fileURLToPath(import.meta.resolve('@earendil-works/pi-coding-agent'))),'cli.js');
     const c=client=new RpcClient({cwd,cliPath:cli,provider:'pace-test',model:'fixture',env:{PI_CODING_AGENT_DIR:agent,PI_COMPUTER_USE_FAST:'1',
-      PI_COMPUTER_USE_PACE:'1',PI_COMPUTER_USE_LIST:'1',PI_COMPUTER_USE_STREAM:'serial',PI_OFFLINE:'1',PACE_LOOPBACK:base+'/v1',PACE_WIRE:wire},
+      PI_COMPUTER_USE_HISTORY:policy?'1':'0',PI_COMPUTER_USE_PACE:'1',PI_COMPUTER_USE_LIST:'1',PI_COMPUTER_USE_STREAM:'serial',PI_OFFLINE:'1',PACE_LOOPBACK:base+'/v1',PACE_WIRE:wire},
       args:['--no-session','--no-extensions','--no-mcp','--no-skills','--no-context-files','--no-approve','--thinking','max','-e','builtin:tool-search','-e','builtin:codemode',
         '-e',path.resolve('src/index.ts'),'-e',path.resolve('test/fixtures/pace-provider.ts'),'--tools','+codemode']});
     await c.start();const initial=await c.getState();expect(initial.model?.provider).toBe('pace-test');expect(initial.thinkingLevel).toBe('max');
@@ -125,10 +149,18 @@ test.skipIf(!enabled)("V21: one low effort visual decision, then the original ef
       const e=event as unknown as {type:string;method?:string;message?:string};
       if(e.type==='extension_ui_request' && e.method==='notify' && typeof e.message==='string')notes.push(e.message);
     });
+    if(policy){
+      expect(commands.some(cmd=>cmd.name==='computer-history')).toBe(true);
+      expect(await c.prompt('/computer-history '+policy)).toBe('handled');
+    }
     let toggle=true;
     for(const task of ['setup',...cases,'close']){
       seq++;kind=task;gates=0;efforts=[];journal=[];updates=[];stepStart=stepEnd=0;seenResult=false;
-      counts=[];bytes=[];
+      counts=[];bytes=[];patches=[];repeats=[];first=0;
+      if(dynamic && task==='scan'){
+        const key='frame'+samples[seq-2];ready='';control?.(key);
+        await expect.poll(()=>ready,{timeout:3000}).toBe(key);
+      }
       if(toggle!==(kind!=='off')){toggle=!toggle;await c.prompt('/computer-pace '+(toggle?'on':'off'));}
       if(kind==='setup')opened=true;
       notes.length=0;
@@ -142,13 +174,19 @@ test.skipIf(!enabled)("V21: one low effort visual decision, then the original ef
       if(owned)opened=false;
       const check=await c.getState();expect(check.thinkingLevel).toBe('max');expect(check.model?.provider).toBe('pace-test');
       if(!stop && !['ordinary','setup','close'].includes(kind))await c.prompt('/computer-stats');
-      const summary=notes.filter(s=>s.startsWith('Computer run')).at(-1)?.split('Pace: ')[1]?.split('Intervals')[0];
-      console.log('PACE-RPC',JSON.stringify({seq,wire,browser,kind,efforts,images,counts,bytes,history:updates.at(-1)?.slice(-3),tools,failures,gates,journal,elapsed,
+      const note=notes.filter(s=>s.startsWith('Computer run')).at(-1);
+      const summary=note?.split('Pace: ')[1]?.split('Intervals')[0];
+      const timing=note?.split('History: ')[1]?.split('Intervals')[0];
+      console.log('PACE-RPC',JSON.stringify({seq,wire,browser,kind,efforts,images,counts,bytes,
+        ...(policy?{policy,dynamic,first:Math.round(first-start),repeats,patches,timing}:{}),history:updates.at(-1)?.slice(-3),tools,failures,gates,journal,elapsed,
         middle:stepEnd&&Math.round(stepEnd-stepStart),summary,seenResult,owned}));
       expect(stop).toBe(false);
-      expect(counts[0]).toBe(sent);
+      const represented=counts.map((v,i)=>v+repeats[i]);
+      expect(represented[0]).toBe(sent);
       if(images && !['setup','ordinary','close'].includes(kind))sent++;
-      expect(counts.slice(1)).toEqual(efforts.slice(1).map(()=>sent));
+      expect(represented.slice(1)).toEqual(efforts.slice(1).map(()=>sent));
+      if(!policy || policy==='off')expect(repeats.every(v=>v===0)).toBe(true);
+      if(policy!=='compact')expect(patches.every(v=>v===0)).toBe(true);
       if(kind==='setup'||kind==='close'||kind==='ordinary'){
         expect(efforts).toEqual(kind==='ordinary'?['max']:['max','max']);expect(failures).toEqual([]);if(kind==='close')expect(owned).toBe(true);continue;
       }
@@ -164,6 +202,21 @@ test.skipIf(!enabled)("V21: one low effort visual decision, then the original ef
       if(kind==='click')expect(journal).toEqual(['down','hit']);
       else if(kind==='locate')expect(ends.find(e=>e.toolName==='computer_vision')?.result?.details?.semantic?.verdict).toBe('unique');
       else expect(seenResult).toBe(true);
+    }
+    if(policy){
+      const transcript=await c.getMessages();
+      for(const m of transcript)if(m.role==='toolResult')for(const block of m.content)if(block.type==='image')
+        expect(sha(block.data)===latest.get(m.toolCallId.split('|')[0])).toBe(true);
+      const audit=await checkHistory(transcript,saved,sent,pins);
+      expect(latest.size).toBe(sent);
+      expect(await c.prompt('/computer-history status')).toBe('handled');
+      const report=notes.findLast(s=>s.startsWith('Skydive history:'));
+      console.log('HISTORY-CHECK',JSON.stringify({wire,browser,policy,dynamic,...audit,report}));
+      expect(report).toContain('history: '+policy);
+      if(policy==='off')expect(audit.same).toBe(sent);
+      else if(dynamic){
+        expect(audit.repeats).toBe(1);expect(audit.patches).toBe(policy==='compact'?2:0);
+      }else expect(audit.repeats).toBe(sent-pins.size-1);
     }
   }finally{
     if(client){if(opened && !stop){kind='close';seq++;efforts=[];await client.promptAndWait('Release the temporary fixture.',undefined,16000).catch(()=>undefined);}await client.stop();}

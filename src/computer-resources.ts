@@ -432,6 +432,7 @@ export class ComputerResources {
   private sensing?:Sensing;
   stream?:PlanningStream;
   pace?:import("./computer-pace.ts").ComputerPace;
+  history?:import("./visual-history.ts").VisualHistory;
   private readonly streamImages=new WeakSet<AbortController>();
   private requestIndex=0;
   private providerWait?:number;
@@ -458,7 +459,7 @@ export class ComputerResources {
   /** Stop, mode changes and aborts spend old input authority. A guarded desktop
    * also retires observations when the agent settles, before resetting its pulse. */
   revokeInput(keepBlueprints=false) {
-    if(!keepBlueprints || this.local?.desktopStopped)this.workflows?.clear();
+    if(!keepBlueprints || this.local?.desktopStopped){this.workflows?.clear();this.history?.clear();}
     this.inputCycle++;
     for (const ref of this.local?.revokeInput() ?? []) {
       this.retireWindow(ref);
@@ -1481,6 +1482,18 @@ export class ComputerResources {
       }
     }
     return result;
+  }
+
+  /** Only direct, session-owned views. A native window reference is a unique
+   * registration UUID, not a reusable OS handle, title, user alias or URL. */
+  historyScope(path:string,view:ComputerResult["details"]){
+    if(!this.history?.active || view.mode!=="safe" || view.sense || view.viewport || view.highlight || view.sequence || view.watch ||
+       view.selected_frames || view.rendered_frames || view.action_attempts || view.popup_hint || view.sandbox)return;
+    try{
+      const target=this.address(path);
+      if(target.kind!=="window" || target.ref!==view.window_ref)return;
+      if(this.paceSource(path,view,{action:"scan"})?.valid())return (view.page_frame?"page:":"window:")+target.ref;
+    }catch{return;} // A retired alias must not fail a successful read.
   }
 
   /** Bind a possible low-effort follow-up only to a live, explicitly shown

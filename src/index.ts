@@ -8,6 +8,7 @@ import { McpDriver } from "./driver.ts";
 import { registerComputerMode } from "./mode.ts";
 import { registerComputerStats } from "./computer-stats.ts";
 import { registerComputerPace } from "./computer-pace.ts";
+import { registerVisualHistory } from "./visual-history.ts";
 import { registerPlanningStream } from "./stream-plan.ts";
 import { registerListLease } from "./list-lease.ts";
 import { registerQuickCommands } from "./quick-commands.ts";
@@ -92,6 +93,9 @@ export default async function computerUse(pi: ExtensionAPI): Promise<void> {
   let clearQuick:ReturnType<typeof registerQuickCommands>|undefined;
   if (provider.resources.fast) {
     const stats=registerComputerStats(pi);
+    const history=process.env.PI_COMPUTER_USE_HISTORY;
+    if(history===undefined || history==="1" || history==="compact")
+      registerVisualHistory(pi,provider.resources,humanStop,stats,history==="compact"?"compact":history==="1" || profile?"exact":"off");
     const pace=process.env.PI_COMPUTER_USE_PACE;
     if(pace===undefined || pace==="1")registerComputerPace(pi,provider.resources,humanStop,stats,pace==="1" || !!profile);
     if(features.list)
@@ -112,7 +116,7 @@ export default async function computerUse(pi: ExtensionAPI): Promise<void> {
     clearQuick=registerQuickCommands(pi,provider.resources,getMode,humanStop,sample=>stats.quick(sample));
   }
   if(profile)registerDevRuntime(pi,profile,features,()=>!!loading || humanStop.stopped || !!clearQuick?.active() ||
-    !!session?.reloadBusy() || provider.resources.reloadBusy(),undefined,()=>!!provider.resources.pace?.on);
+    !!session?.reloadBusy() || provider.resources.reloadBusy(),undefined,()=>!!provider.resources.pace?.on,()=>provider.resources.history?.setting??"off");
   cancelWork = () => {clearQuick?.();return provider.resources.revokeInput();};
   canEnterSafe = () => !provider.resources.hasUnapprovedAgentBrowser();
   // Every extension has loaded by session_start, so an IDE that accepts the provider has done so by now.

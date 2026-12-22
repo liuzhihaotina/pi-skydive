@@ -341,9 +341,29 @@ This opt-in configuration lives in `pi-skydive-dev.json` in the **agent director
 {"root":"D:/dev/pi-skydive","watch":true,"list":true,"workflow":true,"stream":"serial"}
 ```
 
-The matching root enables the fast trial and defaults the one-step pace option to on. `stream` accepts `off`, `serial` (no speculative OCR) or `overlap` (early local recognition of already authorized images). Explicit `PI_COMPUTER_USE_*` feature flags take precedence. This file does not select a desktop mode or grant permission to use a window.
+The matching root enables the fast trial and defaults to one-step pace on and exact screenshot history. `stream` accepts `off`, `serial` (no speculative OCR) or `overlap` (early local recognition of already authorized images). Explicit `PI_COMPUTER_USE_*` feature flags take precedence. This file does not select a desktop mode or grant permission to use a window.
 
 After switching packages, start a new Pi process or issue `/reload` in an idle interactive session. `/skydive status` shows the loaded source fingerprint, path and feature flags. `/skydive pause` and `/skydive resume` control this session's watcher. `/skydive check` checks for pending changes. Edits to source, runtime scripts, skills or the computer guide are debounced and must pass local TypeScript checking before automatic reload. Reload waits for idle, an empty interactive editor and queue, and no active computer session resources such as claims, browsers, watches, sandbox, shortcuts or an emergency stop. In TUI and RPC the update uses Pi's full resource reload, not live replacement inside a running action. Extension-local state may reset. Print and JSON sessions do not watch files. No Git pulls, package installs or model requests are part of this watcher. Settings, dependencies, native binaries and the profile itself require manual maintenance. A successful typecheck does not guarantee runtime correctness. A newly launched process reads the current files directly, so do not restart midway through a broken edit.
+
+#### Screenshot history (Windows fast trial)
+
+This feature changes **only the messages on their way to a model that accepts images**. It does not change the screenshot visible in Pi, the original tool result, recorded history, the most recent full view, or the input checks. It is not a redaction or deletion feature. Ordinary Pi session storage and compaction still apply. Use only authorized views, never sensitive captures.
+
+In the standalone fast trial, use `/computer-history status` to see the current policy. Only the user should change it, while idle:
+
+| Command | Effect on subsequent eligible reads |
+| --- | --- |
+| `/computer-history exact` | Collapse byte-identical older PNGs of the same view of the same window. Keep the newest copy in full. |
+| `/computer-history compact` | Also try up to two small historical patches per request. Costs local processing; a model might find a crop harder to interpret than the full view. |
+| `/computer-history off` | Stop changing request copies, clear the tracker and leave the original messages in use. |
+
+The selection follows the current Pi session branch. The initial setting is off outside a matching development profile. Before launching, `PI_COMPUTER_USE_HISTORY=1` defaults to exact and `PI_COMPUTER_USE_HISTORY=compact` defaults to compact. An explicit `PI_COMPUTER_USE_HISTORY=0` removes both the command and tool option. Clearing or changing policy does not permanently edit any old image.
+
+- Only a successful explicit `computer_read` of a single `image` or `page-image` in an active, Safe, session-owned local window or disposable page can qualify. Use a direct read or a single matching read in Codemode. The final tool result must still carry that same single PNG. Separate windows and native/page views never share references. Reads with `sense`, existing personal windows, displays, viewports, recordings, action receipts, other tools, user uploads, scripts with multiple calls, and ambiguous or transformed images are left alone.
+- **Keep evidence in full.** Use `keep_image:true` on the read when a before/after comparison, critical detail or original frame is needed. Example: `{"path":"computer:chart","views":["page-image"],"keep_image":true}`. Do not work around a safety refusal to acquire a second copy.
+- The request keeps the original text and tool-call pairings. An old duplicate is represented by a short note referring to a full image in the same request, e.g. `H1`. This label describes pixels, **not** the same app state or permission. In compact mode a historical patch contains the **earlier** pixels and their offset on the referenced full image. Never use a patch, history label or old coordinates to authorize or target input. Obtain a current observation.
+- Compact mode compares all channels of opaque, same-size PNGs without a motion threshold. A padded rectangle must cover every pixel difference, span no more than a quarter of the original area, and the encoded patch must use no more than half the original image data. Large, unsupported or uncertain differences retain the original. The full reference is never another patch. Exact mode does not decode images.
+- The tracker holds at most 96 read proofs, no new screenshot archive. It compares at most 32 MiB of base64 per request; images outside the budget remain full. On reload, branch change, session compaction, model change, interruption or permission reset the tracker can forget proofs, so full history may appear again. `/computer-stats` counts changes across context copies; a repeated frame can be omitted on several requests. Base64 counts are not JSON body bytes, billed tokens, provider cache hits or wall-time savings.
 
 #### One-step reasoning pace (Windows fast trial)
 

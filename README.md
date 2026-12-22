@@ -14,7 +14,7 @@ Pi Skydive is an experimental Windows desktop and browser automation extension f
 
 ## What changed
 
-V1–V21 are development milestones, not upstream npm releases. Reading text or locating a control does not grant permission to click it. A `delivered` receipt confirms delivery, not that the application did what the user intended.
+V1–V22 are development milestones, not upstream npm releases. Reading text or locating a control does not grant permission to click it. A `delivered` receipt confirms delivery, not that the application did what the user intended.
 
 | Stage | Change | Results and limits |
 | --- | --- | --- |
@@ -39,6 +39,7 @@ V1–V21 are development milestones, not upstream npm releases. Reading text or 
 | V19 | [Reuse a verified search or preview workflow](src/workflow.ts) after a fresh check of the same window, controls and starting state. | In the three-step comparison, 4 → 2 provider requests and 6 → 1 computer tool calls. A hand-bundled script also used 2 requests. No action on a stored ID alone. |
 | V20 | [Read a visual list across screens](src/visual-list.ts). Register the overlap, OCR only newly revealed cells, and retain the positions of repeated records. | A 20-row synthetic list needed 5 verified wheel requests with no intermediate model turns. This reads visible cells, not unopened detail pages. |
 | V21 | [Lower reasoning effort for one declared visual step](src/computer-pace.ts) on a session-owned Safe window. | 132/132 designated sequences used `max → low → max` on a scripted provider. No change to the model or global thinking level. |
+| V22 | [Deduplicate old screenshots](src/visual-history.ts) in the outgoing context only. | Across 51 requests on a repeating chart, inline image occurrences fell from 390 to 72. Original history and full current frames kept. |
 
 ## Benchmarks
 
@@ -158,6 +159,23 @@ npm.cmd run test:live -- test/live/pace.live.ts --maxWorkers=1 --bail=1 --report
 
 </details>
 
+### V22: avoid sending identical old screenshots
+
+This changes **request copies**, not the stored conversation. With `exact`, an earlier identical read points to a retained full image from the same window. The latest view stays full. Sensor reads and reads marked `keep_image:true` are excluded. The optional `compact` mode can also send an old region with its position on a later full image.
+
+Real Pi RPC with a scripted loopback provider. Six paired sessions per setting (Chrome and Edge × three API formats), each with 15 mostly identical reads and 51 requests. The two sensor reads stay intact. Totals below cover all six sessions, not an estimate of billed tokens.
+
+| Repeated chart | Off | Exact |
+| --- | ---: | ---: |
+| HTTP requests | 306 | 306 |
+| Inline image occurrences | 2,340 | 432 |
+| JSON request bodies, bytes | 78,849,101 | 22,684,101 |
+| Median sum of RPC prompt times per session, including open/close | 14,503 ms | 14,581 ms |
+
+**71.23% less request data, no consistent local speedup.** A separate changing chart used 2 sessions per mode, 8 reads each. Body totals for off / exact / compact: 9,572,251 / 8,030,227 / 6,288,599 bytes. Median scan time: 807.5 / 797.5 / 830.5 ms (16 scans per mode). Compact cost extra local work. Across both charts, all 228 originals matched Pi's in-memory history; the 4 patches in final payloads reconstructed the earlier pixels exactly. This does not establish that a model interprets a crop as well as a full screenshot, or predict network, caching or inference gains.
+
+To reproduce, use the V21 PowerShell setup above. Before the test command, set `$env:LIVE_HISTORY = 'exact'` or `'off'`. For the changing chart add `$env:LIVE_HISTORY_SCENE = '1'` and also test `'compact'`. Each run uses a fresh process. [History policy](docs/computer-resources.md#screenshot-history-windows-fast-trial) · [Wire audit](test/fixtures/history-audit.ts)
+
 ### Three detail panels: model round trips vs. local execution
 
 All three strategies used V14 with real Pi RPC, Codemode, disposable Chrome and local OCR. **The model provider was scripted.** Each strategy ran three times in rotating order. All 9 tasks passed, with 27/27 trusted clicks and corresponding completion events independently verified.
@@ -196,8 +214,9 @@ pi.cmd --no-session --no-extensions -e builtin:tool-search -e builtin:codemode -
 - Workflows are **off by default**. For a private test in Safe mode, set `$env:PI_COMPUTER_USE_WORKFLOW = '1'` before launching. Each run needs fresh authorization. A template is local to this session, window and document. It is not a macro recorder or authorization for sensitive actions.
 - Continuous reading is **off by default**. Set `$env:PI_COMPUTER_USE_LIST = '1'` before launch to expose `computer_scan.list`. It never clicks, types or opens details. A pre-existing native window requires a separate, user-only, one-shot rectangle and downward wheel budget for scrolling. That policy was tested with a simulated driver, not a personal account.
 - For [one-step reasoning pace](docs/computer-resources.md#one-step-reasoning-pace-windows-fast-trial), use `/computer-pace status`, `/computer-pace on` or `/computer-pace off` while idle. Off by default except in a matching development profile. `PI_COMPUTER_USE_PACE=0` removes the option.
+- Use `/computer-history status` to check screenshot handling. The development profile defaults to `exact`; `/computer-history off` disables it. The feature is off by default without a profile. Never use a historical crop or label to target input.
 - For a trusted local checkout, the [optional development profile](docs/computer-resources.md#local-development-profile-and-idle-reload) supports type-checked reloads while idle. Use `/skydive status` to see the loaded revision, feature flags and watch state.
-- Local validation passed `npm run typecheck` and **1,702 unit tests across 65 relevant files**. The original V18 Chrome regression recorded two unexpected pre-plan moves. A passive control reproduced them without input calls; isolating browser launch from the test page passed all 6 cases. V20 live validation was partial on Edge. This is not the entire CI suite or proof of universal app support. Native Windows background point clicks may still return `unknown`; browser success does not resolve that limitation.
+- Local validation passed `npm run typecheck` and **1,805 unit tests across 66 relevant files**. The original V18 Chrome regression recorded two unexpected pre-plan moves. A passive control reproduced them without input calls; isolating browser launch from the test page passed all 6 cases. V20 live validation was partial on Edge. This is not the entire CI suite or proof of universal app support. Native Windows background point clicks may still return `unknown`; browser success does not resolve that limitation.
 
 ---
 

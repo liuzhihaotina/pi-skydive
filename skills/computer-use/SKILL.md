@@ -38,6 +38,10 @@ For a series of actions, use `computer_session` to begin on the host machine bef
 
 `/computer-quick on` is an optional **user-only** input mode for exact navigation phrases on a single session-opened local target. Only describe it to the user; do not invoke it from tools, scripts or generated messages. `/computer-quick off` disables it. Never hand an uncertain operation off to another executor. Normal prompts still require the usual permissions and checks. See `docs:computer` for target restrictions and examples.
 
+### Earlier screenshots (fast trial)
+
+When the read schema offers `keep_image`, set `keep_image:true` for evidence, before/after comparisons and details that must remain visible in full. The user's `/computer-history` setting may replace older identical reads with notes referring to a retained full image in the same request. Compact mode can also show a labelled **old** patch. A history label such as `H1` is not a frame ID. Identical pixels do not imply unchanged application state. Never use a historical patch or its coordinates for input; use the latest authorized observation. Do not change history policy, capture extra images or split a working flow to force a particular representation.
+
 ### One simple visual decision (fast trial)
 
 Prefer a checked local flow or one Codemode script if the plan is known. Only when a **separate** visual decision is already necessary and `next_step` is available on `computer_read`, the normal planner can mark one non-sensitive Safe-mode read on a local window this session opened and holds. Use explicit `image` or disposable `page-image`. Do not mark ambiguous tasks, existing personal windows, history reads or final review. Do not add a request just to lower effort or change the user's `/computer-pace` setting.
