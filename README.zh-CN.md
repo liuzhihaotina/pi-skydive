@@ -14,7 +14,7 @@ Pi Skydive 是 [Pi](https://pi.dev/) 的 Windows 桌面与浏览器自动化实�
 
 ## 优化清单
 
-V1–V23 是本分支的开发阶段，不是上游的 npm 版本号。分析文字、定位控件和获得输入权限是三件不同的事。识别不确定时停止，不把“驱动已送达”当作业务成功。
+V1–V24 是本分支的开发阶段，不是上游的 npm 版本号。分析文字、定位控件和获得输入权限是三件不同的事。识别不确定时停止，不把“驱动已送达”当作业务成功。
 
 | 阶段 | 改动 | 实测或能力边界 |
 | --- | --- | --- |
@@ -41,6 +41,7 @@ V1–V23 是本分支的开发阶段，不是上游的 npm 版本号。分析文
 | V21 | [只为一次已声明的视觉操作降低推理档位](src/computer-pace.ts)，限 SAFE 下的自有窗口 | 脚本化提供方收到的 132/132 组指定请求均为 `max → low → max`，未更换模型或全局思考档位。 |
 | V22 | 只在模型请求副本里[精简历史截图](src/visual-history.ts) | 重复画面场景下，每 51 次请求内联图片出现次数从 390 降至 72。保留原始会话与最新全图。 |
 | V23 | [等待多种视觉信号](src/visual-wake.ts)，可选页面事件提示和本地文字读回 | 一次调用等待 1–4 个颜色信号。页面事件只能缩短空闲等待，不授权输入。 |
+| V24 | [相邻步骤并行检查](src/window-flow.ts)与[视觉输入循环检测](src/visual-progress.ts) | 保留新就绪检查和派发前复核，已确认的滚动位移会清除循环记录。 |
 
 ## 性能对照
 
@@ -204,6 +205,39 @@ $env:LIVE_WAKE_EDGE = '0'
 npm.cmd run test:live -- test/live/wake.live.ts --maxWorkers=1 --bail=1 --reporter=verbose
 ```
 
+### V24：核验当前动作时，提前检查下一个控件
+
+已批准的 SAFE 工作流可以在 `workflow` 内加 `pipeline:true`。只并行处理下一按钮的**只读条件**。下一步仍须重新检查就绪状态、派发前独立复核，动作完成后再核验两次。不会提前执行模型尚未输出完的指令。选项仅本次有效，不写进模板。
+
+真实 Pi RPC 和本机脚本化提供方，临时页面先填一次输入框、点击一次搜索，等待 160 ms 的延迟更新，再点击一次预览。Chrome 和 Edge 换序对照，每格 6 个样本，不含启动、夹具复位和清理。各方案均为 2 次提供方请求。Windows 另用双按钮临时窗口，结果延迟 340 ms，每种策略 6 个样本；耗时含新一轮初读，不经过 Pi RPC。
+
+| 中位数 | 串行 | 提前检查 | 降幅 |
+| --- | ---: | ---: | ---: |
+| 浏览器，完整计划（`once`） | 858.5 ms | 695.5 ms | 18.99% |
+| 浏览器，复用计划（`reuse`） | 821.5 ms | 727.5 ms | 11.44% |
+| 浏览器，等量合并两组，每策略 12 次 | 846.5 ms | 706 ms | 16.60% |
+| 应用上报结果就绪到点击预览，同一组合 | 205.5 ms | 139.5 ms | 32.12% |
+| Windows UI Automation，复用计划 | 1,125 ms | 1,080.5 ms | 3.96% |
+
+浏览器计时组有 24 次相邻步骤衔接机会，其中 23 次共用了一次就绪检查。**这是本机任务耗时，不是云模型提速。** 另测可循环画面计数器，6 次预期拦截均发生在派发前，14 次画面持续变化的点击和 12 次已确认滚动均通过。相同画面不能证明应用没有执行动作；保守策略可能阻止有意重复，也不是通用循环检测器。[使用边界](docs/computer-resources.md#read-only-lookahead-and-visual-loops-windows-fast-trial) · [工作流测试](test/live/workflow.live.ts) · [进展测试](test/live/progress.live.ts)
+
+<details>
+<summary>使用一次性本机测试夹具复测</summary>
+
+完成安装后使用独立 PowerShell，保持桌面空闲。改为 `LIVE_WORKFLOW_EDGE=1` 测 Edge。计数器设 `LIVE_PROGRESS=1`，仅运行 `test/live/progress.live.ts`（Edge 加 `LIVE_PROGRESS_EDGE=1`）。原生窗口设 `LIVE_WORKFLOW_NATIVE=1` 和 `LIVE_PIPELINE=1`，仅运行 `test/live/native-flow.live.ts`。遇到人工接管立即停止。
+
+```powershell
+$env:PI_QUICK_CLI = Join-Path (npm.cmd root -g) '@earendil-works/pi-coding-agent/dist/bundle/cli.js'
+$env:LIVE_MACHINE = 'local'
+$env:LIVE_PIPELINE = '1'
+$env:LIVE_WORKFLOW = '1'
+$env:LIVE_WORKFLOW_FULL = '1'
+$env:LIVE_WORKFLOW_EDGE = '0'
+npm.cmd run test:live -- test/live/workflow.live.ts --maxWorkers=1 --reporter=verbose --bail=1
+```
+
+</details>
+
 ### 连续阅读三条详情：把模型往返和本地执行分开
 
 真实 Pi RPC、Codemode、临时 Chrome 和本机 OCR，**模型提供方为脚本化响应**。三种策略各 3 轮，轮换顺序，9/9 个任务、27/27 次可信点击及对应完成事件均核验通过。三组都使用 V14，区别在于怎样组织调用。
@@ -244,4 +278,4 @@ pi.cmd --no-session --no-extensions -e builtin:tool-search -e builtin:codemode -
 - [单次推理降档](docs/computer-resources.md#one-step-reasoning-pace-windows-fast-trial)可在空闲时用 `/computer-pace status`、`/computer-pace on` 和 `/computer-pace off` 查看或切换。仅匹配的开发配置默认开启。`PI_COMPUTER_USE_PACE=0` 可在启动时移除该选项。
 - `/computer-history status` 查看截图处理策略。开发配置默认 `exact`，可用 `/computer-history off` 关闭。无开发配置时默认关闭。历史局部图和编号不能用于定位输入。
 - 对于可信的本地开发目录，[可选的开发配置](docs/computer-resources.md#local-development-profile-and-idle-reload)支持通过类型检查后在空闲时重载。`/skydive status` 查看已加载的代码指纹、功能开关和监视状态。
-- 本地 `npm run typecheck` 和 **67 个相关测试文件的 1,934 项单测**通过。V18 的 Chrome 原回归两次在计划发出前记录到意外鼠标移动，无输入调用的对照也能复现。将浏览器启动页与测试页分开后，6 个用例均通过。V20 的 Edge 真机检查只完成了一部分。这不是全仓 CI 或全部软件兼容性证明。Windows 原生后台坐标点击仍可能返回 `unknown`，不能把浏览器成功当作该问题已解决。
+- 本地 `npm run typecheck` 和 **69 个相关测试文件的 2,054 项单测**通过。V18 的 Chrome 原回归两次在计划发出前记录到意外鼠标移动，无输入调用的对照也能复现。将浏览器启动页与测试页分开后，6 个用例均通过。V20 的 Edge 真机检查只完成了一部分。这不是全仓 CI 或全部软件兼容性证明。Windows 原生后台坐标点击仍可能返回 `unknown`，不能把浏览器成功当作该问题已解决。

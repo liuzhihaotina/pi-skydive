@@ -45,11 +45,15 @@ interface Scheduled { action?: WebAction; active?: true;
   /** An adjacent snapshot already passed readiness. Dispatch always samples again. */
   readyHint?: boolean }
 interface Step extends Scheduled { before: UiCondition[]; expect: UiCondition }
-export interface FlowPlan<S = Step> { steps: S[]; timeout: number; interval: number; stable: number }
-export interface FlowTick<S = Step> { revision: string; phase: "ready" | "send" | "verify"; step: S; budget: number; locked?: Location }
+/** Internal only. No verb, handle, coordinates or reusable input token. */
+type Readiness=Pick<Step,"before"|"expect">;
+export interface FlowPlan<S = Step> { steps: S[]; timeout: number; interval: number; stable: number; ahead?:Readiness[] }
+export interface FlowTick<S = Step> { revision: string; phase: "ready" | "send" | "verify"; step: S; budget: number; locked?: Location; ahead?:Readiness }
 export interface FlowReply { state: "pending" | "matched" | "sent" | "stop" | "unknown"; reason?: string; attempt?: ActionAttempt; location?: Location; events?: RegionEvent[];
   /** Private matcher evidence on a confirmed preview. Not an input point or caller option. */
-  nextReady?:Location }
+  nextReady?:Location;
+  /** Only counted on the two successful verification samples of a bound step. */
+  nextSatisfied?:boolean }
 export type FlowWorker<S = Step> = (tick: FlowTick<S>, signal: AbortSignal) => Promise<FlowReply>;
 
 /** Validate and normalize every step before any window, observation or input is touched. */
@@ -120,6 +124,7 @@ export interface FlowReceipt {
   backend: "browser" | "native" | "visual" | "page-visual" | "monitor" | "page-monitor";
   timeline?: Timeline;
   workflow?:import("./workflow.ts").WorkflowNote;
+  pipeline?:{probes:number;shared:number;discarded:number};
   id: string; outcome: "running" | "verified" | "stopped" | "cancelled" | "timed_out" | "unknown";
   phase: FlowTick["phase"]; verified_steps: number; total: number; samples: number; elapsed_ms: number;
   action_attempts: ActionAttempt[]; reason?: string;
@@ -158,6 +163,13 @@ export class WindowFlows {
     const id = randomUUID();
     const receipt: FlowReceipt = { id, backend, outcome: "running", phase: "ready", verified_steps: 0, total: plan.steps.length,
       samples: 0, elapsed_ms: 0, action_attempts: [] };
+    if(plan.ahead){
+      if((backend!=="browser" && backend!=="native") || plan.stable!==2 || plan.steps.length<2 ||
+          plan.ahead.length!==plan.steps.length-1 || plan.steps.some((s,i)=>!s.workflow || s.workflow.index!==i ||
+            s.workflow.proof!==plan.steps[0].workflow?.proof || !s.action || (i>0 && s.action.action!=="click") || s.routed || s.readyHint))
+        throw Error("Lookahead requires a bound sequential workflow.");
+      receipt.pipeline={probes:0,shared:0,discarded:0};
+    }
     if (backend !== "native" && backend !== "browser") receipt.timeline = newTimeline();
     const job: Job = { window, receipt, started: Date.now(), abort: new AbortController(), done: Promise.resolve() };
     // A monitor must not claim it is watching during companion startup. A failure, timeout or human
@@ -187,7 +199,11 @@ export class WindowFlows {
     };
     try {
       let carried:Location|undefined;
+      // A single boolean credit, scoped to this job and adjacent step. It must
+      // survive two confirmations, then a new host sample and the send guard.
+      let creditAt:number|undefined;
       for (const step of plan.steps) {
+        let candidateAt:number|undefined;
         const prepared = r.backend === "native" && plan.stable === 1 && step.readyHint;
         r.phase = !step.action ? "verify" : prepared ? "send" : "ready";
         // Count the router's independent preflight as the first readiness sample, never an
@@ -209,7 +225,11 @@ export class WindowFlows {
             : r.backend === "native" ? nativeAttempt(r.verified_steps, "semantic_action", {})
             : { ...browserAttempt(step.action!, frame, "unknown"), step: r.verified_steps };
           if (attempt) r.action_attempts.push(attempt); else r.samples++;
+          const ahead=r.phase==="verify"?plan.ahead?.[r.verified_steps]:undefined;
+          if(ahead && r.pipeline)r.pipeline.probes++;
+          const sampledAt=performance.now();
           const reply = await boundedTick(worker, { revision, step, phase: r.phase, ...(sending && locked ? { locked } : {}),
+            ...(ahead?{ahead}:{}),
             budget: Math.max(1, Math.floor(deadline - performance.now())) }, signal);
           if (r.timeline && (reply.events || !job.armed)) {
             const log = r.timeline, before = log.latest;
@@ -233,6 +253,9 @@ export class WindowFlows {
             return stop("stopped", reply.reason ?? "Page changed.");
           }
           if (sending) {
+            // The worker can synchronously resolve and abort in the same turn.
+            // Winning Promise.race is not evidence that delivery was verified.
+            if(signal.aborted || performance.now()>=deadline)return stop("unknown","Interrupted during dispatch. Do not replay.");
             if (reply.state !== "sent") return stop("unknown", "Unexpected dispatch result.");
             if (r.backend === "browser" || r.backend === "page-visual") Object.assign(attempt!, browserAttempt(step.action!, frame, "delivered"), { step: r.verified_steps });
             else if (attempt?.outcome !== "delivered" || (r.backend === "visual" ? attempt.observed_delivery !== (step.active ? "foreground" : "background") : attempt.observed_route !== "native_uia"))
@@ -242,6 +265,22 @@ export class WindowFlows {
           }
           if (expired()) return;
           if (reply.state !== "matched" && reply.state !== "pending") return stop("unknown", "Invalid observation.");
+          if(r.pipeline && creditAt!==undefined){
+            if(r.phase!=="ready")return stop("stopped","Invalid workflow handoff.");
+            if(reply.state==="matched" && !reply.location && performance.now()-creditAt<500){
+              matches=1;r.pipeline.shared++;
+            }else r.pipeline.discarded++;
+            creditAt=undefined;
+          }
+          if(ahead && r.pipeline){
+            if(reply.state==="matched" && reply.nextSatisfied===true && !reply.location){
+              if(matches===0)candidateAt=sampledAt;
+              else if(matches===1 && candidateAt!==undefined)creditAt=candidateAt;
+            }else{
+              if(candidateAt!==undefined)r.pipeline.discarded++;
+              candidateAt=undefined;
+            }
+          }
           // A moving candidate is not a stable target, even if the template matches every frame.
           if (!sameLocation(locked, reply.location)) matches = 0;
           locked = reply.state === "matched" ? reply.location : undefined;

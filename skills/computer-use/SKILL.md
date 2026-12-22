@@ -42,6 +42,11 @@ For a series of actions, use `computer_session` to begin on the host machine bef
 
 When the read schema offers `keep_image`, set `keep_image:true` for evidence, before/after comparisons and details that must remain visible in full. The user's `/computer-history` setting may replace older identical reads with notes referring to a retained full image in the same request. Compact mode can also show a labelled **old** patch. A history label such as `H1` is not a frame ID. Identical pixels do not imply unchanged application state. Never use a historical patch or its coordinates for input; use the latest authorized observation. Do not change history policy, capture extra images or split a working flow to force a particular representation.
 
+### Progress and single-step lookahead (fast trial)
+
+- For a fully authorized Safe workflow of named controls, `workflow:{action:"once",pipeline:true}` (or `learn` / `reuse` with the required fields) can check the next button while verifying the current step. This is for an already validated plan, not permission to execute a partial response. It never authorizes parallel input. Do not use for ambiguous actions or to retry a partial result.
+- A visual loop hint means the pixels are repeating. Stop polling; use a bounded condition if appropriate. A `visual_progress_*` refusal blocked the current request, not necessarily the preceding operation. Stop that sequence, verify without input and ask the user if needed. Never replay an uncertain input or switch routes to bypass a veto. A confirmed wheel displacement is progress, not proof of the destination.
+
 ### One simple visual decision (fast trial)
 
 Prefer a checked local flow or one Codemode script if the plan is known. Only when a **separate** visual decision is already necessary and `next_step` is available on `computer_read`, the normal planner can mark one non-sensitive Safe-mode read on a local window this session opened and holds. Use explicit `image` or disposable `page-image`. Do not mark ambiguous tasks, existing personal windows, history reads or final review. Do not add a request just to lower effort or change the user's `/computer-pace` setting.

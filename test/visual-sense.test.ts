@@ -9,6 +9,7 @@ import {DesktopTakeover} from "../src/desktop-takeover.ts";
 import {DesktopActivity} from "../src/desktop-activity.ts";
 import {VisualSettings} from "../src/native-visuals.ts";
 import {VisualHistory} from "../src/visual-history.ts";
+import {VisualProgress} from "../src/visual-progress.ts";
 import {clickPlan,pressPlan,scrollPlan} from "../src/computer-tools.ts";
 
 const start={action:"start",observation:"computer:observation/o-demo"};
@@ -141,6 +142,32 @@ async function fixture(guarded=true,fast=true){
   return {cfg,human,cwd,driver,peer,r,win,observation,read,arm,scroll};
 }
 
+test.each(["compact","ordinary","click"])("a fresh read after unresolved wheel motion cannot replay through %s",async kind=>{
+  const f=await fixture(),activity=new DesktopActivity(new VisualSettings(),()=>"chart",f.human);
+  activity.attach({send:async()=>true});await activity.begin("Check a static fixture");
+  f.driver.desktopActivity=activity;
+  Object.assign(f.driver,{coordinateScroll:true});
+  const original=f.driver.call;let wheels=0,other=0;
+  f.driver.call=async(name,args,signal)=>{
+    if(name==="scroll_at"){
+      wheels++;
+      return {content:[],structuredContent:{attempted:true,delivered:true,attempted_axes:["y"],delivered_axes:["y"],
+        pointer_attempted:false,pointer_delivered:false,pointer_changed:false,pointer_at_target:null,foreground_changed:false,foreground_at_target:null,
+        delta_x:0,delta_y:args.delta_y,unit:"wheel_detents",delivery_mode:"background",route:"posted",effect:"unverifiable"}};
+    }
+    if(!["get_window_state","release_window"].includes(name))other++;
+    return original(name,args,signal);
+  };
+  f.r.progress=new VisualProgress();f.r.progress.begin();
+  try{
+    const first=await f.scroll();expect(first.details.status).toBe("delivered");expect(first.details.scroll_motion?.verdict).toBe("unconfirmed");
+    expect(wheels).toBe(1);const id=await f.read();f.r.progress.begin();
+    const result=kind==="compact"?await f.scroll():await f.r.input(f.win,f.cwd,kind==="click"?
+      clickPlan({window:f.win.source,x:25,y:25}):scrollPlan({window:f.win.source,delta_y:1}));
+    expect(result.details).toMatchObject({status:"refused",state:{code:"visual_progress_uncertain"},action_attempts:[]});
+    expect(f.r.grantsAuthority(f.r.address(id))).toBe(false);expect(wheels).toBe(1);expect(other).toBe(0);
+  }finally{await f.r.closeAll();}
+});
 test.each(["ok","cancel","mode","activity","revoke","human","clock","geometry","permission","retired","guard","deadline"])("one-shot until spends the view and cannot be used for later input: %s",async kind=>{
   const f=await fixture(),activity=new DesktopActivity(new VisualSettings(),()=>"chart",f.human);
   activity.attach({send:async()=>true});await activity.begin("Check a private color");

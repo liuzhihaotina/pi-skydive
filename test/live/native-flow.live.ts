@@ -15,6 +15,7 @@ import { nativeIntent } from "../fixtures/route-intent.ts";
 
 // No personal windows or real app data. Only fixture registration/launch is supplied by the harness.
 // Lifetime checks, claims, UIA walks, semantic actions and verification go through the shipped Windows driver.
+const pipelineTrial=process.env.LIVE_PIPELINE==="1";
 const workflow=process.env.LIVE_WORKFLOW_NATIVE==="1";
 const routed=!workflow && process.env.LIVE_ROUTE==="1";
 const enabled = process.platform === "win32" && process.env.LIVE_MACHINE === "local" && (workflow || routed || process.env.LIVE_NATIVE_FLOW === "1");
@@ -96,24 +97,34 @@ test.skipIf(!enabled)("local SAFE native flow: verified actions, interruption an
           const status={test_id:"Result"};let id="";
           const steps=[{action:"click",target:{role:"button",name:"Search"},when:{target:status,value:"Waiting"},expect:{target:status,value:"Ready"}},
             {action:"click",target:{role:"button",name:"Preview"},expect:{target:status,value:"Selected"}}];
-          for(const kind of ["learn","reuse","move","rename","relearn","duplicate"]){
-            events.length=sent.length=walks=screenshots=0;
+          // Each independent six-trial block starts with a new verified
+          // learning run. The learning step itself counts toward the 12-use limit.
+          const kinds=pipelineTrial?["learn","reuse","ahead","ahead","reuse","ahead","reuse",
+            "relearn","ahead","reuse","reuse","ahead","reuse","ahead","rename","relearn","duplicate"]:
+            ["learn","reuse","move","rename","relearn","duplicate"];
+          for(const kind of kinds){
+            if(human.stopped)throw Error("human_stop: no more native test work");
+            const pipeline=pipelineTrial && kind!=="reuse"?{pipeline:true}:{};
+            events.length=sent.length=times.length=walks=screenshots=0;
             if(kind!=="learn"){
               child!.stdin!.write(kind+"\n");
               for(let i=0;i<150&&!events.includes("armed");i++)await sleep(10);
-              expect(events).toEqual(["armed"]);await sleep(65);events.length=0;
+              expect(events).toEqual(["armed"]);await sleep(65);events.length=times.length=0;
             }
             const began=performance.now();
             const observation=kind.endsWith("learn")?r.shorten(`computer:observation/${(await r.read(win,cwd,["full"]))!.details.observation_id}`):undefined;
-            const request=observation?{action:"run",observation,steps,workflow:{action:"learn"}}:
-              {action:"run",workflow:{action:"reuse",id,window:win.source}};
+            const request=observation?{action:"run",observation,steps,workflow:{action:"learn",...pipeline}}:
+              {action:"run",workflow:{action:"reuse",id,window:win.source,...pipeline}};
             if(kind==="rename" || kind==="duplicate"){
               await expect(r.flow(request,cwd)).rejects.toThrow();expect(sent).toEqual([]);expect(events).toEqual([]);
               await expect(r.flow(request,cwd)).rejects.toThrow();expect(sent).toEqual([]);
               console.log("WORKFLOW-WIN",JSON.stringify({kind,blocked:true,walks,sent}));continue;
             }
             const done=await r.flow(request,cwd);const ms=Math.round(performance.now()-began);
-            console.log("WORKFLOW-WIN",JSON.stringify({kind,ms,walks,screenshots,sent,events,outcome:done.outcome,state:done.workflow?.state,reason:done.reason}));
+            console.log("WORKFLOW-WIN",JSON.stringify({kind,ms,walks,screenshots,sent,events,outcome:done.outcome,state:done.workflow?.state,reason:done.reason,
+              ...(pipelineTrial?{samples:done.samples,uses:done.workflow?.uses,look:done.pipeline,after:times.at(-1)!-times.at(-2)!}:{})}));
+            if(pipelineTrial && kind!=="reuse")expect(done.pipeline?.probes).toBeGreaterThanOrEqual(2);
+            else expect(done.pipeline).toBeUndefined();
             expect(done.outcome).toBe("verified");expect(done.workflow?.id).toBeTruthy();expect(done.workflow!.id).not.toEqual(id);
             expect(events).toEqual(["submit","ready","pick"]);expect(sent).toEqual(["invoke","invoke"]);expect(screenshots).toBe(1);
             id=done.workflow!.id!;

@@ -877,7 +877,7 @@ export function registerComputerTools(pi: ExtensionAPI, resources: ComputerResou
   if (resources.fast) pi.registerTool({
     ...common, name: "computer_flow", label: "Window flow", annotations: inputAnnotations,
     description: "Run a verified plan on a local session-opened Windows window or disposable page. Choose steps for controls, visual for guarded pixels (search_px to relocate, shape with within for a computer_vision candidate), or observe for a read-only event monitor. Use run or start then wait by id. Low-risk actions only. Stop on incomplete results; never replay a prefix."+
-      (resources.workflows?" Safe-only workflow: run with workflow.action learn or once and a verified status chain. Match by window without input. Reuse with the latest id, same window and fresh search value; no implicit permission. Forget by id and window.":""),
+      (resources.workflows?" Safe-only workflow: run with workflow.action learn or once and a verified status chain. Match by window without input. Reuse with the latest id, same window and fresh search value; no implicit permission. Optional workflow.pipeline checks one adjacent button during verification; no early input. Forget by id and window.":""),
     parameters: resources.workflows?workflowParameters:flowParameters,
     async execute(_id, params, signal, _update, ctx) {
       try {
@@ -907,6 +907,7 @@ export function registerComputerTools(pi: ExtensionAPI, resources: ComputerResou
           (observing ? `Read-only; no input. ${log?.first_frame_ms !== undefined ? `First frame at ${log.first_frame_ms} ms. ` : "No confirmed frame. "}`
             : prefix ? `Dispatch: ${prefix}. ` : "") +
           (log ? `Key frames ${log.keyframes}/${log.frames}, latest=${log.latest}, evicted=${log.dropped}. ${summary ?? ""} ` : "") +
+          (r.pipeline?`Read-only lookahead: ${r.pipeline.probes} probes, ${r.pipeline.shared} shared readiness samples, ${r.pipeline.discarded} discarded. `:"")+
           (r.workflow?`Workflow ${r.workflow.state}: ${r.workflow.id??"no next id"}. ${r.workflow.buttons.join(" → ")}; uses ${r.workflow.uses}. No input authority. `:"")+
           (running ? `Phase: ${r.phase}. Use computer_flow wait or cancel with this id.` : verified ? "The requested conditions held. Read again before new input."
             : `${r.reason ?? "Stopped."} Read the window before deciding. Never replay the prefix.`);

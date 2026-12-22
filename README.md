@@ -14,7 +14,7 @@ Pi Skydive is an experimental Windows desktop and browser automation extension f
 
 ## What changed
 
-V1–V23 are development milestones, not upstream npm releases. Reading text or locating a control does not grant permission to click it. A `delivered` receipt confirms delivery, not that the application did what the user intended.
+V1–V24 are development milestones, not upstream npm releases. Reading text or locating a control does not grant permission to click it. A `delivered` receipt confirms delivery, not that the application did what the user intended.
 
 | Stage | Change | Results and limits |
 | --- | --- | --- |
@@ -41,6 +41,7 @@ V1–V23 are development milestones, not upstream npm releases. Reading text or 
 | V21 | [Lower reasoning effort for one declared visual step](src/computer-pace.ts) on a session-owned Safe window. | 132/132 designated sequences used `max → low → max` on a scripted provider. No change to the model or global thinking level. |
 | V22 | [Deduplicate old screenshots](src/visual-history.ts) in the outgoing context only. | Across 51 requests on a repeating chart, inline image occurrences fell from 390 to 72. Original history and full current frames kept. |
 | V23 | [Wait for alternative visual signals](src/visual-wake.ts), with optional activity hints and local text readback. | A single call waits for 1–4 colors. Page events can shorten an idle pause, never authorize input. |
+| V24 | [Overlap adjacent checks](src/window-flow.ts) and [detect repeating visual input](src/visual-progress.ts). | A new readiness sample and the dispatch guard still run. Confirmed wheel movement breaks a cycle. |
 
 ## Benchmarks
 
@@ -204,6 +205,39 @@ $env:LIVE_WAKE_EDGE = '0'
 npm.cmd run test:live -- test/live/wake.live.ts --maxWorkers=1 --bail=1 --reporter=verbose
 ```
 
+### V24: check the next control while verifying the current action
+
+For an already approved Safe workflow, set `pipeline:true` inside `workflow`. Only the next button's **read-only** conditions can overlap. A new readiness check, a separate pre-dispatch check and both result samples still run. This does not execute partial model output. The option is per run and is not saved in the template.
+
+Real Pi RPC and a scripted loopback provider; the temporary page accepts one field fill, one Search click and one Preview click after a 160 ms delayed update. The browser comparison alternates order on Chrome and Edge, with 6 trials per cell, excluding launch, fixture reset and cleanup. All strategies used 2 provider requests. Windows uses a separate two-button form with a 340 ms delayed result and 6 trials per strategy; its times include a fresh grounding read but not Pi RPC.
+
+| Median | Serial | Lookahead | Reduction |
+| --- | ---: | ---: | ---: |
+| Browser, full plan (`once`) | 858.5 ms | 695.5 ms | 18.99% |
+| Browser, stored plan (`reuse`) | 821.5 ms | 727.5 ms | 11.44% |
+| Browser, equal mix of both, 12 per strategy | 846.5 ms | 706 ms | 16.60% |
+| App-reported ready to Preview, same mix | 205.5 ms | 139.5 ms | 32.12% |
+| Windows UI Automation, stored plan | 1,125 ms | 1,080.5 ms | 3.96% |
+
+Of 24 possible handoffs in the browser timing cohort, 23 shared a readiness sample. **These are local task measurements, not cloud model speedups.** In a separate frame-counter test, all 6 intended loop vetoes stopped before dispatch; 14 changing-frame clicks and 12 confirmed scrolls passed. An unchanged screen is not proof of no app effect. The veto can conservatively stop intentional repeats; it is not a universal loop detector. [Contract](docs/computer-resources.md#read-only-lookahead-and-visual-loops-windows-fast-trial) · [Workflow test](test/live/workflow.live.ts) · [Progress test](test/live/progress.live.ts)
+
+<details>
+<summary>Reproduce on a disposable local fixture</summary>
+
+Use a fresh PowerShell after setup, with the desktop idle. Repeat with `LIVE_WORKFLOW_EDGE=1` for Edge. For the counter test, set `LIVE_PROGRESS=1` and run only `test/live/progress.live.ts` (`LIVE_PROGRESS_EDGE=1` for Edge). For the local Windows form use `LIVE_WORKFLOW_NATIVE=1` with `LIVE_PIPELINE=1` and run only `test/live/native-flow.live.ts`. Stop on intervention.
+
+```powershell
+$env:PI_QUICK_CLI = Join-Path (npm.cmd root -g) '@earendil-works/pi-coding-agent/dist/bundle/cli.js'
+$env:LIVE_MACHINE = 'local'
+$env:LIVE_PIPELINE = '1'
+$env:LIVE_WORKFLOW = '1'
+$env:LIVE_WORKFLOW_FULL = '1'
+$env:LIVE_WORKFLOW_EDGE = '0'
+npm.cmd run test:live -- test/live/workflow.live.ts --maxWorkers=1 --reporter=verbose --bail=1
+```
+
+</details>
+
 ### Three detail panels: model round trips vs. local execution
 
 All three strategies used V14 with real Pi RPC, Codemode, disposable Chrome and local OCR. **The model provider was scripted.** Each strategy ran three times in rotating order. All 9 tasks passed, with 27/27 trusted clicks and corresponding completion events independently verified.
@@ -244,7 +278,7 @@ pi.cmd --no-session --no-extensions -e builtin:tool-search -e builtin:codemode -
 - For [one-step reasoning pace](docs/computer-resources.md#one-step-reasoning-pace-windows-fast-trial), use `/computer-pace status`, `/computer-pace on` or `/computer-pace off` while idle. Off by default except in a matching development profile. `PI_COMPUTER_USE_PACE=0` removes the option.
 - Use `/computer-history status` to check screenshot handling. The development profile defaults to `exact`; `/computer-history off` disables it. The feature is off by default without a profile. Never use a historical crop or label to target input.
 - For a trusted local checkout, the [optional development profile](docs/computer-resources.md#local-development-profile-and-idle-reload) supports type-checked reloads while idle. Use `/skydive status` to see the loaded revision, feature flags and watch state.
-- Local validation passed `npm run typecheck` and **1,934 unit tests across 67 relevant files**. The original V18 Chrome regression recorded two unexpected pre-plan moves. A passive control reproduced them without input calls; isolating browser launch from the test page passed all 6 cases. V20 live validation was partial on Edge. This is not the entire CI suite or proof of universal app support. Native Windows background point clicks may still return `unknown`; browser success does not resolve that limitation.
+- Local validation passed `npm run typecheck` and **2,054 unit tests across 69 relevant files**. The original V18 Chrome regression recorded two unexpected pre-plan moves. A passive control reproduced them without input calls; isolating browser launch from the test page passed all 6 cases. V20 live validation was partial on Edge. This is not the entire CI suite or proof of universal app support. Native Windows background point clicks may still return `unknown`; browser success does not resolve that limitation.
 
 ---
 

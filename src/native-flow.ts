@@ -108,7 +108,18 @@ export class NativeFlow {
     if (expected === "unknown") return stop("Ambiguous or unreadable result.");
     if (phase === "verify") {
       if (expected !== "satisfied") return { state: "pending" };
-      this.preview(ui, this.plan.steps[this.plan.steps.indexOf(step) + 1]);
+      const next=this.plan.steps[this.plan.steps.indexOf(step)+1];
+      if(tick.ahead){
+        if(!step.workflow || !next?.workflow || next.workflow.index!==step.workflow.index+1 || next.action?.action!=="click" ||
+          next.before!==tick.ahead.before || next.expect!==tick.ahead.expect)return stop("Unexpected workflow lookahead.");
+        const target=queryNative(ui,next.before[0].selector!);
+        if(target.length!==1 || !safeControl(target[0]) || !isDeepStrictEqual(controlKey(target[0]),this.targets.get(next)) ||
+           !target[0].actions.includes("invoke"))return stop("Next workflow control changed.");
+        const checks=next.before.map(c=>measure(ui,c)),after=measure(ui,next.expect);
+        if(checks.includes("unknown") || after==="unknown")return stop("Uncertain workflow precondition.");
+        return {state:"matched",nextSatisfied:after==="unsatisfied" && checks.every(c=>c==="satisfied")};
+      }
+      this.preview(ui, next);
       return { state: "matched" };
     }
     if (expected === "satisfied") return stop("Expected state already present; nothing sent for this step.");

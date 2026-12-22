@@ -434,6 +434,8 @@ export class ComputerResources {
   stream?:PlanningStream;
   pace?:import("./computer-pace.ts").ComputerPace;
   history?:import("./visual-history.ts").VisualHistory;
+  progress?:import("./visual-progress.ts").VisualProgress;
+  pipelineStats?:(sample:NonNullable<FlowReceipt["pipeline"]>)=>void;
   private readonly streamImages=new WeakSet<AbortController>();
   private requestIndex=0;
   private providerWait?:number;
@@ -1488,7 +1490,7 @@ export class ComputerResources {
   /** Only direct, session-owned views. A native window reference is a unique
    * registration UUID, not a reusable OS handle, title, user alias or URL. */
   historyScope(path:string,view:ComputerResult["details"]){
-    if(!this.history?.active || view.mode!=="safe" || view.sense || view.viewport || view.highlight || view.sequence || view.watch ||
+    if((!this.history?.active && !this.progress?.active) || view.mode!=="safe" || view.sense || view.viewport || view.highlight || view.sequence || view.watch ||
        view.selected_frames || view.rendered_frames || view.action_attempts || view.popup_hint || view.sandbox)return;
     try{
       const target=this.address(path);
@@ -2078,8 +2080,9 @@ export class ComputerResources {
         const budget=Math.floor(limit-(performance.now()-started));
         if(budget<500)throw new ComputerRequestError("Insufficient workflow budget.");
         const result=await this.boundFlow({action:"run",observation:computerSource("observation",id),steps,stable:2,timeout_ms:budget},cwd,cancel,
-          undefined,false,{template,proof,query});
+          undefined,false,{template,proof,query,pipeline:"pipeline" in p && p.pipeline===true});
         result.elapsed_ms=Math.ceil(performance.now()-started);
+        if(result.pipeline)this.pipelineStats?.(result.pipeline);
         if(!live() || !verifiedRun(result,steps.length,backend)){
           if(result.outcome==="verified")return {...result,outcome:"unknown" as const,reason:"Workflow interrupted. Do not replay."};
           return result;
@@ -2120,7 +2123,7 @@ export class ComputerResources {
     return this.boundFlow(raw,cwd,signal);
   }
   private async boundFlow(raw: unknown, cwd: string, signal?: AbortSignal, guardRef?:string, routed=false,
-    workflow?:{template:Blueprint;proof:string;query?:string}): Promise<FlowReceipt> {
+    workflow?:{template:Blueprint;proof:string;query?:string;pipeline:boolean}): Promise<FlowReceipt> {
     if (!this.fast) throw new ComputerRequestError("Window flows need the fast trial.");
     const request = flowRequest(raw);
     if ("id" in request) return this.flows.control(request.id, request.action, signal, request.after);
@@ -2207,6 +2210,7 @@ export class ComputerResources {
           if(!before)throw new ComputerRequestError("Missing workflow precondition.");
           step.workflow={...surface(t),proof,index,before,query};
         }
+        if(workflow.pipeline)request.plan.ahead=request.plan.steps.slice(1).map(({before,expect})=>({before,expect}));
       }
       const ui = browser ? undefined : new NativeFlow(snapshot.result, session.windowTarget(window)!, request.plan);
       id = this.flows.start(window, revision, request.plan, (tick, stop) => {
@@ -2280,6 +2284,28 @@ export class ComputerResources {
     }finally{await this.releaseSense(w,false);}
   }
 
+  /** Only veto an already scoped point or a motion-only request. This path
+   * never collects a frame or promotes a cached screenshot to input authority. */
+  private progressCheck(ref:string,s:ComputerSession,p:InputPlan){
+    const guard=this.progress;
+    if(!guard?.active || this.getMode()!=="safe" || this.local!==s || !s.desktopActivity?.active ||
+       (p.label!=="click" && p.label!=="scroll"))return;
+    const page=s.isBrowserWindow(ref);
+    if(!s.quickTargets().some(t=>t.ref===ref && t.kind===(page?"page":"window")))return;
+    const scope=(page?"page:":"window:")+ref;
+    const blocked=guard.blocked(scope);if(blocked)return blocked;
+    if(p.then || p.target)return;
+    if(p.motionOnly && typeof p.native!=="string" && p.label==="scroll" && (!page || p.space!=="window"))
+      return guard.enter(scope,{kind:"wheel",dx:Number(p.native.delta_x??0),dy:Number(p.native.delta_y??0)});
+    if(!p.point || p.label!=="click" || typeof p.native==="string" || p.native.action!=="click" ||
+       p.native.count || p.native.button || p.native.modifiers)return;
+    const frame=page?undefined:s.windowFrame(ref);
+    const kept=page && p.frameId?this.visualFrames.get(p.frameId):undefined;
+    const png=kept?.window===ref?kept.png:frame && s.holdsObservation(ref,frame.observation_id) &&
+      this.snapshots.get(frame.observation_id)?.displayedImage?frame.png:undefined;
+    if(png)return guard.enter(scope,{kind:"click",png,x:p.point.x,y:p.point.y});
+  }
+
   private async ordinaryInput(address:ComputerAddress & {ref:string},cwd:string,plan:InputPlan,signal?:AbortSignal):Promise<ComputerResult>{
     this.checkFresh(address.ref);
     // In a viewport, points are pixels of the viewport's image and its pixels show what the action changed.
@@ -2295,8 +2321,18 @@ export class ComputerResources {
         (page ? !plan.point || !session.canReadPageFrame(address.ref) : !session.canReadReceipt(address.ref)))
         throw new ComputerRequestError("Motion-only feedback requires a claimed Windows wheel target or a point on a disposable page.");
     }
-    const result=await this.inputAt(address, session, plan, cwd, place, signal, viewport);
-    return cycle===this.inputCycle?result:this.interrupted(address.ref,result);
+    const check=viewport?undefined:this.progressCheck(address.ref,session,plan);
+    if(check && "stop" in check){
+      if(check.stop!=="busy"){this.retireWindow(address.ref);this.needsRead.add(address.ref);}
+      return {isError:true,content:[{type:"text",text:`Visual progress guard: ${check.stop}. This request sent nothing. Stop and inspect; do not replay or switch routes.`}],
+        details:{window_ref:address.ref,mode:this.getMode(),status:"refused",action_attempts:[],state:{code:"visual_progress_"+check.stop}}};
+    }
+    let done:ComputerResult|undefined;
+    try{
+      const result=await this.inputAt(address, session, plan, cwd, place, signal, viewport);
+      done=cycle===this.inputCycle?result:this.interrupted(address.ref,result);
+      return done;
+    }finally{check?.finish(done);}
   }
 
   private interrupted(ref:string,result:ComputerResult):ComputerResult {

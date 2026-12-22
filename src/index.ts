@@ -9,6 +9,7 @@ import { registerComputerMode } from "./mode.ts";
 import { registerComputerStats } from "./computer-stats.ts";
 import { registerComputerPace } from "./computer-pace.ts";
 import { registerVisualHistory } from "./visual-history.ts";
+import { registerVisualProgress } from "./visual-progress.ts";
 import { registerPlanningStream } from "./stream-plan.ts";
 import { registerListLease } from "./list-lease.ts";
 import { registerQuickCommands } from "./quick-commands.ts";
@@ -94,6 +95,8 @@ export default async function computerUse(pi: ExtensionAPI): Promise<void> {
   if (provider.resources.fast) {
     const stats=registerComputerStats(pi);
     provider.resources.wakeStats=stats.wake.bind(stats);
+    registerVisualProgress(pi,provider.resources,stats);
+    provider.resources.pipelineStats=stats.lookahead.bind(stats);
     const history=process.env.PI_COMPUTER_USE_HISTORY;
     if(history===undefined || history==="1" || history==="compact")
       registerVisualHistory(pi,provider.resources,humanStop,stats,history==="compact"?"compact":history==="1" || profile?"exact":"off");

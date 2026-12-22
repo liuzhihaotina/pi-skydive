@@ -27,7 +27,8 @@ export function registerStandaloneTools(pi: ExtensionAPI, resources: ComputerRes
     "For one known low-risk action in a local window you opened, computer_route can choose DOM, UIA or explicitly scoped painted input before committing. Use a named empty textbox for draft or a named button and exact test_id result for click. Existing claimed windows: inspect counts only. Never retry a stopped or uncertain action. /computer-stats reports the last settled computer run.",
     "For known low-risk steps use computer_flow run: current DOM observation for disposable browser pages; current ui/full observation for a session-opened local Windows app (UI Automation wait, fill and button click only, no Enter). For independent work use start then wait, not a status loop. No sensitive actions. Stop on navigation, dialogs or uncertainty.",
     ...(resources.pace?["Only when a separate visual model decision is already necessary, mark a Safe window image read with next_step:{action:'scan'} for regions or {action:'locate'} for vision. For authorized bounded list or guarded click use the exact declared limits or label. Next response: just one corresponding tool call grounded in this image, or exactly return await tools.computer_scan({...}); with literal JSON (likewise vision/click). Never mark final review, sensitive or ambiguous work. No additional permission. Prefer one script or local flow when sufficient."]:[]),
-    ...(resources.workflows?["In Safe mode only, with a new authorization for each run, computer_flow run can learn one successful named Search/Filter/Preview button chain with explicit initial and exact result states on the same status test_id. An optional first browser fill uses an empty Query textbox, and each result must end in the new term. Use workflow:{action:'learn'} with the demonstrated steps and current observation; later workflow:{action:'reuse',window,id,value} alone uses a fresh read and spends that id. Match by window without input or forget with window and id. No Enter, forms, secrets, sending or account actions. Never replay partial results."]:[]),
+    ...(resources.workflows?["In Safe mode only, with a new authorization for each run, computer_flow run can learn one successful named Search/Filter/Preview button chain with explicit initial and exact result states on the same status test_id. An optional first browser fill uses an empty Query textbox, and each result must end in the new term. Use workflow:{action:'learn'} with the demonstrated steps and current observation; later workflow:{action:'reuse',window,id,value} alone uses a fresh read and spends that id. For a fully authorized chain, add pipeline:true inside workflow to check the next control during verification, never to send early. Match by window without input or forget with window and id. No Enter, forms, secrets, sending or account actions. Never replay partial results."]:[]),
+    ...(resources.progress?["Repeated identical reads or cycling panels can indicate a loop. Use a bounded wait instead of polling. A visual_progress refusal sent nothing for that request: stop, never repeat or change routes. Verified wheel movement is progress."]:[]),
     "Wheel displacement only: computer_scroll motion_only:true on a claimed Windows point or explicit CSS point on a disposable page after DOM read. Check scroll_motion.verdict, not delivery. Read again before more input. Never retry unconfirmed input. On desktop takeover stop and wait for the human to resume.",
     "For a known persistent color signal, prefer computer_sense action until with signals on a Safe session-owned image, instead of polling. Use idle_ms to back off only when a delay is acceptable. Never trust activity alone or act on a wait frame.",
     "For a change-sensitive planning pause on a local session-owned window only, computer_read with views [image, sense] or [page-image, sense] monitors locally until a fresh read, one guarded input, stop, expiry or turn end. No pixel streaming. Use computer_sense for a color cue or the event journal. A change invalidates the old plan even on return; re-read. No implicit permission to act.",
@@ -84,15 +85,22 @@ export function registerStandaloneTools(pi: ExtensionAPI, resources: ComputerRes
           }
         }
       }
-      const note = read.canonical.find(block => block.type === "text")?.text ?? "";
       const images = read.canonical.filter(block => block.type === "image").map(({ data, mimeType }) => ({ type: "image" as const, data, mimeType }));
       const [first] = images;
-      if(resources.history?.active && !("keep_image" in params && params.keep_image) && !read.isError && !signal?.aborted && view &&
-         !read.details.presentationTruncated && images.length===1 && params.offset===undefined && params.limit===undefined &&
+      if((resources.history?.active || resources.progress?.active) && !("keep_image" in params && params.keep_image) && !read.isError &&
+         !signal?.aborted && view && !read.details.presentationTruncated && images.length===1 && params.offset===undefined && params.limit===undefined &&
          params.views?.length===1 && params.views[0]===(view.page_frame?"page-image":"image")){
         const scope=resources.historyScope(params.path,view);
-        if(scope)resources.history.capture(_id,scope,first);
+        if(scope){
+          resources.history?.capture(_id,scope,first);
+          const hint=resources.progress?.read(scope,first.data);
+          if(hint){
+            const lines=new Set([read.content,read.canonical].map(parts=>parts.find(b=>b.type==="text")));
+            for(const line of lines)if(line)line.text+="\n"+hint;
+          }
+        }
       }
+      const note = read.canonical.find(block => block.type === "text")?.text ?? "";
       const value: JsonValue | undefined = first === undefined ? undefined : images.length === 1 ? { ...first, note } : { type: "images", note, images };
       return { content: read.content, details: read.details, ...(read.isError ? { isError: true } : {}), ...(value === undefined ? {} : { structuredContent: value }) };
     },

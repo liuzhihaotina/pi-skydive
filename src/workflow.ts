@@ -5,10 +5,11 @@ import {StringEnum} from "./string-enum.ts";
 import {flowParameters,type FlowReceipt,type FlowRequest} from "./window-flow.ts";
 
 const value=Type.String({minLength:1,maxLength:80,description:"A new non-sensitive search term. Not kept in the workflow."});
+const pipeline=Type.Optional(Type.Literal(true,{description:"Use one approved next-button readiness check alongside result verification. No early input. Per run only."}));
 const ref={id:Type.String({pattern:"^[a-f0-9-]{36}$"}),window:Type.String({minLength:1,maxLength:256})};
 export const workflowParameters=Type.Object({...flowParameters.properties,workflow:Type.Optional(Type.Union([
-  Type.Object({action:StringEnum(["once","learn"] as const)},{additionalProperties:false}),
-  Type.Object({action:Type.Literal("reuse"),...ref,value:Type.Optional(value)},{additionalProperties:false}),
+  Type.Object({action:StringEnum(["once","learn"] as const),pipeline},{additionalProperties:false}),
+  Type.Object({action:Type.Literal("reuse"),...ref,value:Type.Optional(value),pipeline},{additionalProperties:false}),
   Type.Object({action:Type.Literal("forget"),...ref},{additionalProperties:false}),
   Type.Object({action:Type.Literal("match"),window:ref.window},{additionalProperties:false}),
 ],{description:"Optional session-only guarded flow. run + learn/once needs observation and steps. run + reuse takes only id, window and a new value if parameterized; no saved input authority."}))},{additionalProperties:false});
@@ -22,8 +23,8 @@ export interface WorkflowGuard extends WorkflowSurface {
   proof:string;index:number;before:string;query?:string;
 }
 export interface WorkflowNote {state:"learned"|"reused"|"once"|"exhausted";id?:string;uses:number;buttons:string[];parameterized:boolean}
-export type WorkflowInput={action:"learn"|"once";observation:string;template:Blueprint;query?:string}|
-  {action:"reuse"|"forget";window:string;id:string;value?:string}|{action:"match";window:string};
+export type WorkflowInput={action:"learn"|"once";observation:string;template:Blueprint;query?:string;pipeline?:true}|
+  {action:"reuse";window:string;id:string;value?:string;pipeline?:true}|{action:"forget";window:string;id:string}|{action:"match";window:string};
 export type WorkflowMatch={state:"matched";id:string;uses:number;buttons:string[];parameterized:boolean;field?:string;states:string[]};
 const fail=():never=>{throw Error("Unsupported workflow. Use a named search or preview chain, exact state changes and a fresh scope.");};
 function term(input:unknown){
@@ -74,7 +75,7 @@ export function workflowRequest(raw:unknown):WorkflowInput {
     if(!outcomes.includes(result) || after.text===start.text || results.includes(result))return fail();
     previous=after.text;buttons.push(label);results.push(result);
   }
-  return {action:w.action,observation:p.observation,query,template:{field,buttons,status:start.status,initial:start.text,results}};
+  return {action:w.action,observation:p.observation,query,...(w.pipeline?{pipeline:true as const}:{}),template:{field,buttons,status:start.status,initial:start.text,results}};
 }
 export function instantiate(t:Blueprint,query?:string){
   if(!!t.field!==(query!==undefined))return fail();

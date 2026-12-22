@@ -432,6 +432,30 @@ $env:PI_COMPUTER_USE_FAST='1'; $env:PI_COMPUTER_USE_LIST='1'
 npm.cmd run test:live -- test/live/visual-list.live.ts test/live/scroll-motion.live.ts --maxWorkers=1 --reporter=verbose --bail=1
 ```
 
+#### Read-only lookahead and visual loops (Windows fast trial)
+
+**Overlapping checks.** For a previously authorized, non-sensitive sequence that already qualifies for a [verified workflow](#verified-workflows-windows-fast-trial), add `"pipeline":true` **inside** `workflow` on `once`, `learn` or `reuse`. Omit it for serial execution. It is not stored with the template, cannot be used on `match` or `forget`, and is not an option for arbitrary steps, visual clicks or monitor jobs. An example on a synthetic page, with the actual observation and states to be substituted:
+
+```json
+{
+  "action":"run","observation":"computer:local/o2ab","workflow":{"action":"once","pipeline":true},
+  "steps":[
+    {"action":"click","target":{"role":"button","name":"Search"},"when":{"target":{"test_id":"Result"},"value":"Idle"},"expect":{"target":{"test_id":"Result"},"value":"Ready"}},
+    {"action":"click","target":{"role":"button","name":"Preview"},"when":{"target":{"test_id":"Result"},"value":"Ready"},"expect":{"target":{"test_id":"Result"},"value":"Selected"}}
+  ]
+}
+```
+
+- The complete tool call and the **entire** workflow must be approved and validated first. This is local scheduling after approval, not early execution of streamed model output. Neither arbitrary JS nor a second input is queued.
+- When verifying one step, the browser checks the next button's conditions concurrently with the current result. Windows evaluates both against the same UI Automation walk. This may do more work on a slow or changing target. A single bit, never an element handle, action, coordinate or input token, can be carried across one boundary. Both confirming samples must agree. Only one readiness sample can be credited, and only if another fresh readiness check finishes within 500 ms of the first confirming probe. Otherwise normal readiness is required. Dispatch still revalidates the concrete target, identity, permission and preconditions, followed by two fresh result checks. Never replay a stopped or uncertain prefix.
+- `pipeline.probes` counts ticks offering the extra check, including pending ticks; `shared` counts readiness samples credited; `discarded` counts tentative matches lost on a later nonmatch or expiry. They are not completed inputs or time saved. A completed workflow is still subject to the original expiration and use limits. The optional pre-approval OCR setting is unrelated.
+
+**Visual loop detection.** During a fast Agent run, in Safe mode on an active, claimed window opened by this session, identical explicit single-image reads can produce a hint. Three identical reads or two consecutive copies of a period-2 or period-3 sequence suggest polling. This is advisory: read-only inspection remains available. Use a bounded wait or stop, rather than repeatedly asking for the same frame.
+
+For ordinary, unmodified single left clicks on current full-window `image` pixels or a disposable `page-image` frame, another click at the same point on the same exact PNG as the last tracked click is refused. For a two- or three-step cycle, the first click of a third repetition is refused. The comparison uses image content and coordinates, not regenerated capture IDs. It may be conservative on deliberate repeats and it can miss a loop on an animated surface. A matching wheel displacement from `motion_only:true` resets the evidence; no blind motion retry is permitted. An uncertain tracked result also fences subsequent ordinary window clicks and scrolls in that scope, even after a fresh read, for this run. `visual_progress_*` means **this request** sent nothing, not that a previous action had no effect. Do not change target, route, mode or step type to get around a veto.
+
+This is not a general detector for all tools, key sequences, locators, viewports, delegated flows or unrelated windows. It keeps only short, salted digests in memory (six read entries and six click entries per scope, up to 32 scopes). No authorization is stored. The detector spans provider retries up to Agent settlement and resets on branch/session changes. `/computer-stats` reports aggregate hints, input vetoes, verified wheel motion and workflow lookahead. Rechecking state never authorizes a new action.
+
 #### Verified workflows (Windows fast trial)
 
 Off by default. Set `PI_COMPUTER_USE_FAST=1` and `PI_COMPUTER_USE_WORKFLOW=1` in the launching process **only for a trusted, non-sensitive task**. This adds a `workflow` option to `computer_flow`, not another input tool or a shortcut around Pi approval. Use Safe mode, an active computer session, and a claimed, session-opened local Windows app or disposable HTTP(S) document with takeover checks enabled. No existing personal, persistent, attached or remote windows. A workflow is a reuse of verified structural steps, not a recording of arbitrary human or agent activity. It neither starts on its own nor grants permission for a future action.

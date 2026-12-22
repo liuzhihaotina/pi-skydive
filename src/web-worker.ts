@@ -900,13 +900,25 @@ async function flow(tick: FlowTick, signal: AbortSignal): Promise<FlowReply> {
     if (!binding && await blocked()) return stop("Page hidden, changed or blocked by a dialog.");
     if(binding && (await workflowProbe({revision,surface:binding},binding,phase==="verify")!==binding.proof || changed()))
       return stop("Workflow controls, status or document changed.");
+    const ahead=tick.ahead;
+    if(ahead && (phase!=="verify" || !binding))return stop("Unexpected lookahead.");
     const conditions = phase === "verify" ? [step.expect] : [...step.before, step.expect];
-    const sample = await untilDialog(tab, check({ conditions }));
-    if (sample === "dialog" || changed()) return stop("Tab, document or dialog changed.");
-    if (sample.some(c => c.verdict === "unknown")) return stop("Ambiguous target or unreadable condition.");
+    // check() runs read-only locator predicates concurrently. No next action
+    // enters this request. Re-check the workflow identity on every later tick.
+    const sampled=await untilDialog(tab,check({conditions:ahead?[...conditions,...ahead.before,ahead.expect]:conditions}));
+    if (sampled === "dialog" || changed()) return stop("Tab, document or dialog changed.");
+    if (sampled.some(c => c.verdict === "unknown")) return stop("Ambiguous target or unreadable condition.");
+    const sample=ahead?sampled.slice(0,conditions.length):sampled;
     const satisfied = sample.at(-1)?.verdict === "satisfied";
     if(binding && satisfied && sample.at(-1)?.observed!==step.expect.value)return stop("Not an exact workflow result.");
-    if (phase === "verify") return { state: satisfied ? "matched" : "pending" };
+    if (phase === "verify") {
+      if(!satisfied)return {state:"pending"};
+      if(!ahead)return {state:"matched"};
+      const next=sampled.slice(conditions.length);
+      const nextSatisfied=next.length===ahead.before.length+1 && next.at(-1)?.verdict==="unsatisfied" &&
+        ahead.before.every((c,i)=>next[i].verdict==="satisfied" && (c.value===undefined || next[i].observed===c.value));
+      return {state:"matched",nextSatisfied};
+    }
     if (satisfied) return stop("Expected state already present before dispatch; no input sent for this step.");
     if (sample.slice(0, -1).some(c => c.verdict !== "satisfied"))
       return phase === "send" ? stop("Precondition changed before dispatch.") : { state: "pending" };

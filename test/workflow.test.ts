@@ -143,8 +143,21 @@ async function fixture(){
   expect(launch.details.window_ref,JSON.stringify(launch.content.filter(b=>b.type==='text'))).toBeTruthy();
   const win=at("computer:window/"+launch.details.window_ref),observation="computer:observation/"+(await r.read(win,cwd,["ui"]))!.details.observation_id;
   const learn=()=>r.flow({...base,steps:buttons,observation},cwd);
-  return {r,cfg,learn,win,driver,activity,cwd,human};
+  return {r,cfg,learn,win,driver,activity,cwd,human,observation};
 }
+
+test("one lookahead can replace a readiness walk but not the final fresh token; never stored in a learned template",async()=>{
+  const f=await fixture();
+  try{
+    const start=f.cfg.serial;
+    const learned=await f.r.flow({...base,steps:buttons,observation:f.observation,workflow:{action:"learn",pipeline:true}},f.cwd);
+    expect(learned.outcome).toBe("verified");expect(learned.pipeline).toEqual({probes:2,shared:1,discarded:0});
+    expect(learned.samples).toBe(7);expect(f.cfg.trace).toEqual([`w${start+3}:1`,`w${start+7}:2`]);
+    const prior=f.cfg.serial;f.cfg.status="Idle";await f.r.finishTurn(false);
+    const again=await f.r.flow({action:"run",workflow:{action:"reuse",window:f.win.source,id:learned.workflow!.id}},f.cwd);
+    expect(again.pipeline).toBeUndefined();expect(again.samples).toBe(8);expect(f.cfg.serial-prior).toBe(11);
+  }finally{await f.r.closeAll();}
+});
 
 test("real resource binding: settlement spends observations but retains only a verified template; a concurrent second run is refused",async()=>{
   const f=await fixture();const learned=await f.learn();expect(learned.workflow?.state).toBe("learned");
