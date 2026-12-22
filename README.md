@@ -14,7 +14,7 @@ Pi Skydive is an experimental Windows desktop and browser automation extension f
 
 ## What changed
 
-V1–V17 are development milestones, not upstream npm releases. Reading text or locating a control does not grant permission to click it. A `delivered` receipt confirms delivery, not that the application did what the user intended.
+V1–V18 are development milestones, not upstream npm releases. Reading text or locating a control does not grant permission to click it. A `delivered` receipt confirms delivery, not that the application did what the user intended.
 
 | Stage | Change | Results and limits |
 | --- | --- | --- |
@@ -35,6 +35,7 @@ V1–V17 are development milestones, not upstream npm releases. Reading text or 
 | V15 | [Check scroll direction](src/scroll-motion.ts), [detect conflicting delivery evidence](src/action-capability.ts), and [stop pending input on desktop activity](src/desktop-takeover.ts). | 24/24 native wheel movements and 8/8 browser movements matched the fixture logs. The takeover check uses an OS timestamp, not a continuous hook. |
 | V16 | [Opt-in local commands](src/quick-commands.ts) handle exact navigation phrases before a model turn. [Browser checks](src/web-quick.ts) verify the target and result. | In a local Pi RPC comparison, 12 direct scrolls used 0 model requests. A normal question still reached the provider. |
 | V17 | [Watch a window during planning](src/visual-sense.ts) and reject an old action after any observed change, even if the image returns to the original. | A transient signal was followed by a click in 6/6 unguarded cases and 0/10 guarded cases. This optional check adds latency. |
+| V18 | [Overlap local OCR with the end of a streamed reply](src/stream-plan.ts). One proposed scan or labelled canvas click; no speculative input. | 34 trusted single clicks and 12 exact reads across completed positive cases. No pointer events in 9 Chrome negative cases. The Edge run stopped during setup of another case. |
 
 ## Benchmarks
 
@@ -80,6 +81,19 @@ Real Pi RPC, disposable browsers and a **scripted loopback provider**. After the
 
 The first interval ends when the local server receives the page's trusted click report. The second includes opening and closing the browser and the artificial pause. Two hover tests initially stopped before moving: final samples took 261 and 260 ms against a 250 ms limit. Both later ran through the hover check on new fixtures. Use this guard for change-sensitive decisions, not every click. [RPC test](test/live/sense.live.ts) · [Contract and reproduction](docs/computer-resources.md#planning-time-monitor-windows-fast-trial)
 
+### V18: when streaming helps, and when it does not
+
+**Real Pi RPC, scripted provider, no cloud inference.** Both paths use the same V17 guard, OCR and final checks. The serial path starts OCR at tool execution; the overlap path can start on the previously authorized image once a complete literal request has arrived. Neither moves the pointer before Pi authorizes the tool. The provider deliberately waited 750 ms after sending complete arguments, except in the zero-delay control. The main interval runs from sending the last argument fragment to the next HTTP request carrying the tool result. Whole turns also include opening and closing the temporary browser.
+
+| Chrome + Edge, medians | n per path | Main interval: serial → overlap | Whole RPC turn: serial → overlap | Whole-turn reduction |
+| --- | ---: | ---: | ---: | ---: |
+| Cold OCR, labelled click | 6 | 1,625.5 → 1,168.5 ms | 5,046.5 → 4,549.5 ms | 9.85% |
+| Cold OCR, read a label | 6 | 1,436 → 943.5 ms | 4,722 → 4,221.5 ms | 10.60% |
+| Cold OCR, click, no added delay | 6 | 893 → 812.5 ms | 4,212 → 4,153 ms | 1.40% |
+| Warm OCR, labelled click | 5 | 1,137 → 1,120 ms | 5,135 → 5,104 ms | 0.60% |
+
+55 completed cases, 4 provider requests each. Chrome completed 33; Edge completed 22 before case 23 failed to arm or return a usable image. Its remaining cases and the subsequent Windows fixture were not verified in that run. The warm comparison includes 3 Chrome and 2 Edge samples per path. The Chrome warm main interval actually rose from 1,118 to 1,152 ms. These small samples do not establish a speedup on a real provider. [Live harness](test/live/stream-plan.live.ts) · [Opt-in, restrictions and reproduction](docs/computer-resources.md#streaming-preflight-windows-fast-trial)
+
 ### Three detail panels: model round trips vs. local execution
 
 All three strategies used V14 with real Pi RPC, Codemode, disposable Chrome and local OCR. **The model provider was scripted.** Each strategy ran three times in rotating order. All 9 tasks passed, with 27/27 trusted clicks and corresponding completion events independently verified.
@@ -114,7 +128,8 @@ pi.cmd --no-session --no-extensions -e builtin:tool-search -e builtin:codemode -
 - On an existing personal window, `computer_scan` can only read scoped regions with the required permission and claim. Automatic previews are limited to disposable pages opened by this session. Never batch sign-in, sending, payments, approvals or account changes. Check important OCR values against the image.
 - With one eligible session-opened window, type `/computer-quick on` in Pi, then send `scroll down`, `a little more`, `previous tab` or `zoom in` as separate messages. Use `/computer-quick off` to leave. This session-only mode is off by default, expires after 120 seconds of inactivity and does not control existing personal windows. Tab switching and temporary viewport magnification are for supported disposable browsers only.
 - For a short planning pause, request `computer_read` with `views:["image","sense"]` or `views:["page-image","sense"]` on an eligible session-opened window. `computer_sense` returns events, not new input authority. A fresh read ends the monitor. Do not retry uncertain input.
-- Local validation passed `npm run typecheck`, **1,193 unit tests across 60 relevant files** and 5 live regression files. This is not the entire CI suite or proof of universal app support. Native Windows background point clicks may still return `unknown`; browser success does not resolve that limitation.
+- Streaming preflight is **off by default**. In a trusted session on non-sensitive test data only, set `$env:PI_COMPUTER_USE_STREAM = '1'` before the launch command above. Local OCR of the already authorized image may start **before** the final tool approval; no early input or result release. Omit this flag if that is inappropriate.
+- Local validation passed `npm run typecheck` and **1,291 unit tests across 61 relevant files**. The V18 live checks are partial as noted above. This is not the entire CI suite or proof of universal app support. Native Windows background point clicks may still return `unknown`; browser success does not resolve that limitation.
 
 ---
 

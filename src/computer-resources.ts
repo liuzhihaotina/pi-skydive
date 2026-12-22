@@ -26,6 +26,7 @@ import { WindowsInk } from "./vision-ocr.ts";
 import { PreviewScan, ScanReader, scanRequest, type ScanItem } from "./visual-scan.ts";
 import { RegionObserver } from "./visual-memory.ts";
 import { senseRequest, VisualSense, type SenseGrab, type SenseReport } from "./visual-sense.ts";
+import { PlanningStream, type Projection, type StreamPlan } from "./stream-plan.ts";
 import type { PageFrame } from "./web-geometry.ts";
 import { checkedName, type ProcessHealth } from "./machine-host.ts";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
@@ -393,7 +394,7 @@ function only(value: Record<string, unknown>, fields: readonly string[]): void {
 interface Sensing {
   ref:string; origin:string; page:boolean; session:ComputerSession; job:AbortController;
   observer:VisualSense; grab:SenseGrab; valid:()=>boolean; checking:boolean;
-  lastId?:string; started?:number; since:number;
+  lastId?:string; started?:number; since:number; staged?:boolean;
 }
 
 /** Addressable projections of one ComputerSession. Cached descriptors never acquire native pixels. */
@@ -410,6 +411,8 @@ export class ComputerResources {
 
   private readonly flows = new WindowFlows();
   private sensing?:Sensing;
+  stream?:PlanningStream;
+  private readonly streamImages=new WeakSet<AbortController>();
   private requestIndex=0;
   private providerWait?:number;
   providerWaiting(active:boolean) {
@@ -451,6 +454,7 @@ export class ComputerResources {
   }
   cancelFlows(clear = false) {
     this.flowEpoch++; // Invalidate a start still resolving the observation's owner.
+    this.stream?.discard();
     this.local?.cancelPopups();
     this.recognizing?.abort(); this.pins.clear(); this.ink.close();
     for (const draft of this.drafts.values()) draft.abort();
@@ -898,6 +902,7 @@ export class ComputerResources {
     const cycle=this.inputCycle;
     const autoSense=views?.includes("sense");
     if(autoSense && views){
+      if(this.local?.desktopStopped)throw new ComputerRequestError("human_stop: desktop input paused. Wait for the human to resume.");
       const kind=views.includes("page-image")?"page":"window";
       if(!this.fast || address.kind!=="window" || this.remoteWindow(address.ref) || views.length!==2 ||
          (kind==="window" && !views.includes("image")) || !this.local?.quickTargets().some(t=>t.ref===address.ref && t.kind===kind) ||
@@ -913,6 +918,7 @@ export class ComputerResources {
     if(autoSense && address.kind==="window"){
       // Reserve before the first asynchronous Read, not only after decoding its pixels.
       const ref=address.ref,job=this.reserveSensor(ref);
+      if(this.stream && views?.includes("page-image"))this.streamImages.add(job);
       try {
         const result=await this.routeOwner.run(job,()=>this.read(address,cwd,views,signal));
         if(result?.details.status!=="observed")return result;
@@ -923,6 +929,9 @@ export class ComputerResources {
         return result;
       }catch{
         this.retireWindow(ref);this.needsRead.add(ref);
+        if(this.local?.desktopStopped)throw new ComputerRequestError("human_stop: desktop input paused during sensor setup. Wait for the human to resume.");
+        if(signal?.aborted || cycle!==this.inputCycle || job.signal.aborted)
+          throw new ComputerRequestError("Sensor setup cancelled or permission changed. No input authorized.");
         throw new ComputerRequestError("Could not arm the requested sensor. No input authorized.");
       }finally{
         if(this.routes.get(ref)===job && this.sensing?.job!==job)this.routes.delete(ref);
@@ -975,7 +984,8 @@ export class ComputerResources {
     if (view.kind === "page-image") {
       if (address.kind !== "window") throw new ComputerRequestError("page-image needs the address of a browser window opened or attached with computer_open.");
       const { session } = await this.routeAddress(cwd, address, signal);
-      const result = await session.observePageFrame(address.ref, signal);
+      const reservation=this.routeOwner.getStore();
+      const result = await session.observePageFrame(address.ref, signal,!!reservation && this.streamImages.has(reservation));
       const frame = result.details.page_frame, image = result.content.find(c => c.type === "image");
       if (this.fast && session === this.local && frame && image?.type === "image" && result.details.state?.visual_flow === true) {
         for (const [id, kept] of this.visualFrames) if (kept.window === address.ref) this.visualFrames.delete(id);
@@ -1560,6 +1570,90 @@ export class ComputerResources {
     return { ...result, elapsed_ms:Math.round(performance.now()-started) };
   }
 
+  /** Streaming is user opt-in even in fast mode. Only cached, explicitly shown
+   * sensor pixels can be processed before the registered tool actually runs. */
+  enableStream(mode:"overlap"|"serial",count?:import("./stream-plan.ts").StreamPort["count"]) {
+    if(!this.fast || this.stream)throw Error("Stream preflight unavailable");
+    return this.stream=new PlanningStream({
+      count,loss:()=>this.sensing?.observer.lost,
+      watching:()=>{
+        const w=this.sensing;
+        return w && !w.checking && !w.job.signal.aborted && w.observer.baseline && w.valid()?w.observer.id:undefined;
+      },
+      project:(p,signal)=>this.projectStream(p,signal),
+      abandon:id=>{
+        const w=this.sensing;
+        if(w?.observer.id===id){w.job.abort();void w.observer.close("interrupted");}
+      },
+    },mode);
+  }
+
+  private async projectStream(p:StreamPlan,signal:AbortSignal):Promise<Projection> {
+    const w=this.sensing;
+    if(!w || w.observer.id!==p.id || !this.stream || w.checking || w.staged || this.recognizing || !w.valid() ||
+       this.routes.get(w.ref)!==w.job || this.needsRead.has(w.ref))throw Error("Invalid projection source");
+    const frame=w.observer.baseline;
+    if(!frame)throw Error("Expired");
+    if(p.kind==="click"){
+      const a=this.address(p.window);
+      if(a.kind!=="window" || a.ref!==w.ref || !w.page || w.origin!==p.origin)throw Error("Wrong canvas");
+    }else {
+      const s=this.visualSource(p.observation,w.session);
+      if(!s.valid() || s.window!==w.ref || s.source!==(w.page?"frame:"+w.origin:w.origin))throw Error("Wrong scan source");
+    }
+    const job=this.recognizing=new AbortController();w.staged=true;
+    const stop=AbortSignal.any([signal,w.observer.lost,w.job.signal,job.signal]);
+    const check=()=>{
+      if(stop.aborted || this.sensing!==w || w.checking || !w.valid() || w.observer.baseline!==frame)throw Error("Source changed");
+    };
+    try {
+      check();
+      if(p.kind==="scan"){
+        const reader=new ScanReader(this.ink.read,p.language,stop);
+        const items=await reader.regions(frame,p.regions);check();
+        return {items,ocr_calls:reader.passes,ocr_ms:Math.round(reader.ocr_ms)};
+      }
+      const result=await locateSemantic(frame,p.within,{text:p.label},this.ink.read,stop);check();
+      const b=result.target;
+      // The proposed coordinate is never generated, corrected or replaced by OCR.
+      if(result.verdict!=="unique" || result.passes!==2 || !b || !result.point ||
+         Math.abs(p.x-b.x-b.width/2)>Math.min(8,b.width*.2) || Math.abs(p.y-b.y-b.height/2)>Math.min(8,b.height*.2))
+        throw Error("Expected a single centred label");
+      return {ocr_calls:result.passes,ocr_ms:Math.round(result.ocr_ms)};
+    }finally{if(this.recognizing===job)this.recognizing=undefined;}
+  }
+
+  /** The only commit paths. They run inside Pi's real execute callback, never
+   * from a delta, a message end event, a timer, or a speculative worker. */
+  async stagedScan(id:string,raw:unknown,cwd:string,signal?:AbortSignal){
+    const start=performance.now(),w=this.sensing;
+    if(!this.stream || !w)throw new ComputerRequestError("Missing monitor");
+    const {plan,value,timing,stop}=await this.stream.claim(id,"computer_scan",raw,cwd,signal);
+    if(plan.kind!=="scan" || !value.items || this.sensing!==w || !w.staged || w.checking || w.observer.id!==plan.id)
+      throw new ComputerRequestError("Invalid scan plan");
+    w.checking=true;
+    const cancel=AbortSignal.any([stop,w.job.signal,...(signal?[signal]:[])]);
+    try {
+      const confirmed=w.valid() && await w.observer.check(w.grab,cancel) && this.sensing===w && w.valid() && !cancel.aborted;
+      const {frames,check_ms}=w.observer.report();
+      return {outcome:confirmed?"observed" as const:"refused" as const,effect:"not-applied",items:confirmed?value.items:[],frames,check_ms,
+        elapsed_ms:Math.round(performance.now()-start),ocr_calls:timing.ocr_calls,ocr_ms:timing.ocr_ms,action_attempts:[],preflight:timing};
+    }finally{await this.releaseSense(w,false);}
+  }
+
+  async stagedClick(id:string,raw:unknown,address:ComputerAddress,click:InputPlan,cwd:string,signal?:AbortSignal){
+    const w=this.sensing;
+    if(!this.stream || !w || address.kind!=="window" || address.ref!==w.ref || !w.page)
+      throw new ComputerRequestError("No staged canvas. Stop and read again.");
+    const staged=await this.stream.claim(id,"computer_click",raw,cwd,signal).catch(()=>undefined);
+    if(!staged || staged.plan.kind!=="click" || this.sensing!==w || !w.staged || w.observer.id!==staged.plan.id ||
+       click.point?.x!==staged.plan.x || click.point.y!==staged.plan.y || click.frameId!==staged.plan.origin)
+      throw new ComputerRequestError("Projection rejected, stale or unconfirmed. No input sent. Stop and read again.");
+    const cancel=signal?AbortSignal.any([signal,staged.stop]):staged.stop;
+    const result=await this.guardedInput(w,address,click,cwd,cancel);
+    return {...result,details:{...result.details,preflight:staged.timing}};
+  }
+
   /** One sensor for one explicitly authorized view. Its frames never enter the
    * observation registry. The only output is a bounded numeric event journal. */
   async sense(raw:unknown,cwd:string,signal?:AbortSignal):Promise<SenseReport> {
@@ -1901,6 +1995,7 @@ export class ComputerResources {
     if (address.kind !== "window" && address.kind !== "viewport")
       throw new ComputerRequestError("Give the window address from Search, Read or a name, such as computer:<machine>/w3qk or computer:game, or a viewport address such as computer:game/pano.");
     const w=this.sensing;
+    if(w?.ref===address.ref && w.staged)throw new ComputerRequestError("A preflight already reserved this view. Do not replay.");
     if(w?.ref===address.ref)return this.guardedInput(w,address,structuredClone(plan),cwd,signal);
     return this.ordinaryInput(address,cwd,plan,signal);
   }

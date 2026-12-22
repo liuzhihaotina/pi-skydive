@@ -50,7 +50,7 @@ const tabs: Tab[] = [];
 let active: Tab | undefined;
 /** Only the latest viewport capture of this browser can ground a click. */
 interface FrameBinding { frame: PageFrame; tab: Tab; geometry: FrameGeometry[]; revision?: string; origin: string; capturedAt: number; spent?: boolean;
-  originalPng?: Buffer; probe?: {id:string;started:number;equal:boolean} }
+  originalPng?: Buffer; probe?: {id:string;started:number;equal:boolean}; streamViewport?:boolean }
 // Fingerprint only the local viewport PNG, before any display scaling. No pixels in the proof.
 const pngFingerprint=(png:Buffer)=>createHash("sha256").update(png).digest();
 let pageFrame: FrameBinding | undefined;
@@ -965,14 +965,48 @@ async function verifiedPageDraft(args: PageDraft, signal: AbortSignal): Promise<
     reason: "A dialog interrupted the page operation. Never replay." };
 }
 
-async function capturePageFrame({senseCapable=false}:{senseCapable?:boolean}={}) {
+// For an explicitly monitored, unscrolled disposable Chromium page only. Use
+// the existing Playwright connection, not a browser port, profile or new tab.
+// Browser sessions detach automatically when their page closes. Do not mix PNG
+// encoders within a frame chain; a failed acquisition invalidates the plan.
+const viewportPeers=new WeakMap<Page,Awaited<ReturnType<BrowserContext["newCDPSession"]>>>();
+async function guardedViewport(tab:Tab,view:FrameGeometry,timeout:number):Promise<Buffer>{
+  const page=tab.page;
+  if(!profile || attached || !context || context!==page.context() || !flowRevision() || tab!==active ||
+     view.scrollX || view.scrollY || view.zoom!==1 || view.visualX || view.visualY)throw Error("No eligible viewport");
+  const stop=performance.now()+timeout;
+  const current=()=>tab===active && !tab.dialog && !page.isClosed() && performance.now()<stop;
+  const acquire=async()=>{
+    let peer=viewportPeers.get(page);
+    if(!peer){peer=await page.context().newCDPSession(page);viewportPeers.set(page,peer);}
+    if(!current())throw Error("Viewport expired");
+    const {visualViewport:v}=await peer.send("Page.getLayoutMetrics");
+    if(!current() || v.pageX!==0 || v.pageY!==0 || v.scale!==1)throw Error("Viewport shifted");
+    // As for Playwright viewport screenshots, clip to the CSS viewport. At a
+    // fractional DPR the compositor surface alone may be one device pixel wider.
+    const clip={x:0,y:0,width:view.innerWidth,height:view.innerHeight,scale:1};
+    const {data}=await peer.send("Page.captureScreenshot",{format:"png",clip,captureBeyondViewport:false,optimizeForSpeed:true});
+    if(!current() || data.length>Math.ceil(16*1024*1024/3)*4)throw Error("Invalid viewport image");
+    const png=Buffer.from(data,"base64");
+    if(png.length<24 || !png.subarray(0,8).equals(Buffer.from([137,80,78,71,13,10,26,10])))throw Error("Not a PNG");
+    return png;
+  };
+  let timer:NodeJS.Timeout|undefined;
+  try{return await Promise.race([acquire(),new Promise<never>((_,reject)=>{
+    timer=setTimeout(()=>reject(Error("Viewport capture timed out")),timeout);timer.unref();
+  })]);}finally{clearTimeout(timer);}
+}
+
+async function capturePageFrame({senseCapable=false,streamViewport=false}:{senseCapable?:boolean;streamViewport?:boolean}={}) {
   pageFrame = undefined;
   const flow = flowRevision();
   const tab = current(), page = idle(tab);
   const revision = tab.frameRevision;
   const before = await readFrameGeometry(page,!!flow && senseCapable);
   // A plain device-pixel screenshot avoids the visible flash from Playwright's CSS-scale or clipped captures.
-  const png = await page.screenshot({ timeout: 10_000 });
+  const direct=streamViewport && senseCapable && !!flow && before.length===1 && !before[0].scrollX && !before[0].scrollY &&
+    page.context().browser()?.browserType().name()==="chromium";
+  const png = direct ? await guardedViewport(tab,before[0],3000) : await page.screenshot({ timeout: 10_000 });
   const capturedAt = performance.now();
   const after = await readFrameGeometry(page);
   const raw = { width: png.readUInt32BE(16), height: png.readUInt32BE(20) };
@@ -982,7 +1016,7 @@ async function capturePageFrame({senseCapable=false}:{senseCapable?:boolean}={})
     throw Error("Could not establish a stable browser viewport. Read the window with page-image again.");
   const frame = { id: randomUUID(), ...pageImageSize(raw) };
   const revisionForFlow = flow && flow === flowRevision() ? flow : undefined;
-  pageFrame = { frame, tab, geometry: before, origin:frame.id, revision:revisionForFlow, capturedAt,
+  pageFrame = { frame, tab, geometry: before, origin:frame.id, revision:revisionForFlow, capturedAt,streamViewport:direct,
     ...(senseCapable && revisionForFlow && png.length<=16*1024*1024?{originalPng:pngFingerprint(png)}:{}) };
   return { frame, png: png.toString("base64"), url: page.url(), title: tab.title, visual: !!revisionForFlow };
 }
@@ -1030,7 +1064,7 @@ async function clickPageFrame(action: WebAction & { frameId?: string; senseProof
       // before pressing. A failed check now is an uncertain partial dispatch.
       if(await untilDialog(tab,page.mouse.move(point.x,point.y))==="dialog" || !live())throw stale();
       const started=performance.now();
-      const png=await untilDialog(tab,page.screenshot({timeout:1000}));
+      const png=await untilDialog(tab,frame.streamViewport?guardedViewport(tab,frame.geometry[0],1000):page.screenshot({timeout:1000}));
       if(png==="dialog" || !live() || !frame.originalPng.equals(pngFingerprint(png)) ||
          JSON.stringify(await readFrameGeometry(page))!==JSON.stringify(frame.geometry) ||
          await pageBlocked(tab) || !await bareCanvas(tab,point,true) || !live() || performance.now()-started>=250)throw stale();
@@ -1092,7 +1126,7 @@ async function visualFrame(args: { origin:string; frameId?:string; point?:{ x:nu
     // Date freshness from the start of screenshot acquisition, never from PNG
     // arrival. The host also enforces 250 ms on its full final sample round trip.
     const started=performance.now();
-    const png=await tab.page.screenshot({timeout:3000});
+    const png=prior.streamViewport?await guardedViewport(tab,prior.geometry[0],3000):await tab.page.screenshot({timeout:3000});
     const size={width:png.readUInt32BE(16),height:png.readUInt32BE(20)};
     if(png.length>16*1024*1024 || !matchesViewport(size,prior.geometry[0]) || !await same() || pageFrame!==prior || signal.aborted ||
        prior.revision!==flowRevision() || active!==tab)return stop();

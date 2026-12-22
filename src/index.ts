@@ -7,6 +7,7 @@ import { loadComputerConfig } from "./config.ts";
 import { McpDriver } from "./driver.ts";
 import { registerComputerMode } from "./mode.ts";
 import { registerComputerStats } from "./computer-stats.ts";
+import { registerPlanningStream } from "./stream-plan.ts";
 import { registerQuickCommands } from "./quick-commands.ts";
 import { registerSetupCommand } from "./setup-command.ts";
 import { ComputerSession, type ComputerResult } from "./session.ts";
@@ -86,6 +87,9 @@ export default async function computerUse(pi: ExtensionAPI): Promise<void> {
   let clearQuick:(()=>void)|undefined;
   if (provider.resources.fast) {
     const stats=registerComputerStats(pi);
+    const streaming=process.env.PI_COMPUTER_USE_STREAM;
+    if(streaming==="1" || streaming==="serial")
+      registerPlanningStream(pi,provider.resources.enableStream(streaming==="1"?"overlap":"serial",(kind,ms)=>stats.preflight(kind,ms)));
     // Count samples wholly inside a provider interval without looking at the request or response.
     pi.on("before_provider_request",()=>{provider.resources.providerWaiting(true);});
     pi.on("message_end",()=>{provider.resources.providerWaiting(false);});

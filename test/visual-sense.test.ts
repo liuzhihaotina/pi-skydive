@@ -197,6 +197,18 @@ test.each(["combined","separate"])("%s setup reserves the target before its firs
   await pending;expect(vi.mocked(f.driver.call).mock.calls.map(([op])=>op)).not.toContain("scroll_at");
   await f.r.closeAll();
 });
+test.each(["before","during"])("a human stop %s sensor setup must not look like a generic setup failure",async when=>{
+  const f=await fixture();
+  if(when==="before")f.human.stop();
+  else {
+    const read=vi.mocked(f.peer.call),old=read.getMockImplementation()!;
+    read.mockImplementationOnce(async(...args)=>{f.human.stop("desktop-activity");return old(...args);});
+  }
+  await expect(f.r.read(f.win,f.cwd,["image","sense"])).rejects.toThrow(/human_stop/);
+  expect(vi.mocked(f.driver.call).mock.calls.every(([op])=>op==="get_window_state")).toBe(true);
+  await f.r.closeAll();
+});
+
 test("sensed wheel does not clamp an off-image point onto an edge control",async()=>{
   const f=await fixture();await f.arm();
   const reply=await f.r.input(f.win,f.cwd,scrollPlan({window:f.win.source,x:size.width,y:1,delta_y:1,motion_only:true}));

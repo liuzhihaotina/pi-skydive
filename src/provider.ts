@@ -92,6 +92,7 @@ export function presentComputerResult(result: ComputerResult, full = false, comp
   if (d.window_ref) lines.push(`Window: ${computerSource("window", d.window_ref)}`);
   if (d.mode === "yolo" && d.popup_hint) lines.push(`At capture: a separate ${d.popup_hint === "open_with" ? "Windows Open With picker" : "dialog"} may be in front, outside this window image. Stop app input; use computer_popup inspect. Not proof of ownership.`);
   if (d.action_attempts?.length) lines.push(`action_attempts: ${JSON.stringify(d.action_attempts)}`);
+  if(d.preflight)lines.push(`Local preflight (${d.preflight.mode}): ${d.preflight.work_ms} ms work, ${d.preflight.overlap_ms} ms before message end. Not proof of application success.`);
   if(d.sense)lines.push(`Sense ${d.sense.state}: ${d.sense.id}; ${d.sense.frames} samples, ${d.sense.provider_frames} during provider intervals, `+
     `${d.sense.latest} events. ${d.sense.stale?"Plan invalid; read again.":"Comparison only."} ${JSON.stringify(d.sense.events)}`);
   if (d.scroll_motion) {
@@ -373,6 +374,7 @@ export interface ComputerReceipt {
   application_effect: "unverified";
   scroll_motion?: ComputerResult["details"]["scroll_motion"];
   sense?: ComputerResult["details"]["sense"];
+  preflight?: ComputerResult["details"]["preflight"];
   reason: string | null;
   code: string | null;
   /** Page state after a browser action. */
@@ -425,6 +427,7 @@ export function computerReceipt(source: string, action: string | null, outcome: 
     ...(d.action_attempts?.length ? { action_attempts: d.action_attempts } : {}),
     ...(d.scroll_motion ? { scroll_motion:d.scroll_motion } : {}),
     ...(d.sense ? { sense:d.sense } : {}),
+    ...(d.preflight ? { preflight:d.preflight } : {}),
     ...(Array.isArray(sequence.steps) ? { steps: (sequence.steps as Record<string, unknown>[]).map(step => ({ index: step.index as number, action: step.action, status: step.status })) } : {}),
     ...(d.successor?.diff ? { changes: d.successor.diff } : {}),
     text: outcome.text,

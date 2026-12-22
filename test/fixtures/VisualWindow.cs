@@ -42,12 +42,19 @@ class VisualWindow : Form {
                 if (scenario=="popup") new Form {Text="Synthetic offer", Width=180, Height=120, StartPosition=FormStartPosition.CenterParent}.Show(this);
             }
             if (armed && !ready && !returned && ms>520 && scenario!="timeout") { ready=true; Refresh(); Report("ready"); }
-            if (scenario=="blink" && ready && ms>920) { ready=false; returned=true; Refresh(); Report("returned"); }
+            if ((scenario=="blink" || scenario=="stream-flash") && ready && ms>920) { ready=false; returned=true; Refresh(); Report("returned"); }
             Invalidate();
         };
     }
     protected override void OnPaint(PaintEventArgs e) {
         Graphics g=e.Graphics;
+        if (scenario=="stream" || scenario=="stream-flash") {
+            bool flash=scenario=="stream-flash" && ready && !returned;
+            g.FillRectangle(flash ? Brushes.LimeGreen : Brushes.White,80,80,250,95);
+            using (var label=new Font("Segoe UI",31,FontStyle.Regular,GraphicsUnit.Pixel))
+                g.DrawString("Search",label,Brushes.Black,148,105);
+            return;
+        }
         g.FillRectangle(Brushes.White,20,20,56,40);
         g.FillRectangle(disturbed && scenario=="shift" ? Brushes.Orange : Brushes.Black,20,20,28,40);
         g.DrawString("Local visual test",Font,Brushes.White,100,32);

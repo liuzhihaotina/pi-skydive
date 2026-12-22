@@ -13,7 +13,8 @@ import { findBundledRuntime } from "../../src/native-runtime.ts";
 import { HumanStop } from "../../src/human-stop.ts";
 import { decodeFrame } from "../../src/pixel-diff.ts";
 
-const sensing=process.env.LIVE_SENSE_NATIVE==="1";
+const streaming=process.env.LIVE_STREAM_NATIVE==="1";
+const sensing=process.env.LIVE_SENSE_NATIVE==="1" || streaming;
 const enabled = process.platform === "win32" && process.env.LIVE_MACHINE === "local" && (process.env.LIVE_VISUAL_FLOW === "1" || sensing);
 const anchor = {x:24,y:24,width:46,height:30};
 const when = {x:100,y:120,width:60,height:40,match:"#32CD32"};
@@ -88,6 +89,42 @@ test.skipIf(!enabled)("local SAFE visual flow on a color chart with independent 
         };
         return peer;
       };
+      if(streaming){
+        // Real Windows and OCR, injected Pi events. The browser RPC test covers
+        // actual provider streaming, nested tool permission and execution order.
+        const queue=r.enableStream("overlap");
+        for(const kind of ["read","stale","cancel","read-again"]){
+          events.length=0;child!.stdin!.write("stream\n");
+          for(let i=0;i<100 && !events.length;i++)await sleep(10);
+          expect(events[0]).toBe("armed");await sleep(100);
+          const img=(await r.read(win,cwd,["image","sense"]))!,sensor=img.details.sense!;
+          expect(sensor.state).toBe("watching");expect(sensor.stale).toBe(false);
+          const args={observation:r.shorten(`computer:observation/${img.details.observation_id}`),language:"en-US",
+            regions:[{x:95,y:89,width:220,height:72}],preflight:{id:sensor.id}};
+          const call={type:"toolCall" as const,id:kind,name:"computer_scan",arguments:args};
+          const partial={content:[call]} as unknown as import("@earendil-works/pi-ai").AssistantMessage;
+          queue.begin();queue.update({type:"toolcall_start",contentIndex:0,partial},cwd);
+          queue.update({type:"toolcall_delta",contentIndex:0,partial,delta:JSON.stringify(args)},cwd);
+          if(kind==="stale")child!.stdin!.write("stream-flash\n");
+          if(kind==="cancel")await r.revokeInput();
+          await sleep(kind==="stale"?1300:700);
+          queue.update({type:"toolcall_end",contentIndex:0,partial,toolCall:call},cwd);queue.seal([call],"toolUse");
+          const blockedPlan=queue.authorize(kind,call.name,args,undefined,cwd);
+          if(kind==="stale" || kind==="cancel"){
+            expect(blockedPlan?.block).toBe(true);
+            await expect(r.stagedScan(kind,args,cwd)).rejects.toThrow();
+            if(kind==="stale")expect(events).toContain("returned");
+            console.log("STREAM-WIN",JSON.stringify({kind,blocked:true,captures}));
+          }else{
+            expect(blockedPlan).toBeUndefined();const answer=await r.stagedScan(kind,args,cwd);
+            console.log("STREAM-WIN",JSON.stringify({kind,ms:answer.elapsed_ms,timing:answer.preflight,frames:answer.frames,items:answer.items}));
+            expect(answer.items[0].text).toBe("Search");expect(answer.preflight.overlap_ms).toBeGreaterThan(0);
+            await expect(r.stagedScan(kind,args,cwd)).rejects.toThrow();
+          }
+          queue.end(kind);expect(blocked).toBe(false);expect(sent).toEqual([]);
+        }
+        return;
+      }
       if(sensing) {
         const area={x:100,y:120,width:60,height:40};
         const grey=async()=>{

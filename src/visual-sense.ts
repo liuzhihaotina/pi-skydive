@@ -83,6 +83,7 @@ export class VisualSense implements SenseSink {
   readonly id=randomUUID();
   private readonly start=performance.now();
   private readonly ctl=new AbortController();
+  private readonly invalidated=new AbortController();
   private readonly ids=new Set<string>();
   private readonly history:Change[]=[];
   private readonly areas:{rect:PixelBox;away:boolean;moving:boolean}[];
@@ -109,6 +110,9 @@ export class VisualSense implements SenseSink {
     return new VisualSense(plan,f,origin);
   }
   get running(){return this.state==="watching";}
+  /** Internal only. Never install this image as an observation or grant. */
+  get baseline(){return this.running && this.frames>0 && !this.dirty?this.base:undefined;}
+  get lost(){return this.invalidated.signal;}
   providerPhase(id?:number){this.provider=id;}
   private record(kind:Change["kind"],region:number,box:PixelBox){
     if(this.history.length===12)this.history.shift();
@@ -153,6 +157,7 @@ export class VisualSense implements SenseSink {
       if(this.streak===2){this.readySeen=true;this.record("cue",0,this.plan.ready);}
     }
     this.latest=original?base:f;
+    if(this.dirty)this.invalidated.abort();
     if(this.plan.ready?this.streak>=2:this.stable)this.waiter?.();
     return {state:"pending"};
   }
@@ -214,6 +219,7 @@ export class VisualSense implements SenseSink {
   private end(state:SenseState){
     if(!this.running)return;
     this.state=state;clearTimeout(this.timer);this.ctl.abort();this.wake?.();this.waiter?.();
+    if(state!=="checked")this.invalidated.abort();
     this.base=this.latest=undefined;this.ids.clear();
   }
   async close(state:"interrupted"|"stopped"="stopped"){this.end(state);await this.task;}

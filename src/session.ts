@@ -226,6 +226,7 @@ export interface ComputerResult {
     /** Motion evidence never upgrades native input delivery to business verification. */
     scroll_motion?: import("./scroll-motion.ts").ScrollMotion;
     sense?: import("./visual-sense.ts").SenseReport;
+    preflight?: import("./stream-plan.ts").StreamTiming;
     agent_image?: Record<string, unknown>;
     page_frame?: PageFrame;
     highlight?: HighlightResult;
@@ -604,6 +605,7 @@ export class ComputerSession {
     return [...this.entries.keys()];
   }
   get guardsDesktop() { return this.driver.takeover !== undefined; }
+  get desktopStopped() { return this.driver.inputStopped===true; }
   private async undisturbed(entry:WindowEntry,cycle:number,ownForeground=false) {
     const valid=()=>cycle===this.inputCycle && !this.driver.inputStopped && this.entries.get(entry.ref)===entry && this.inputAllowed(entry);
     if(!valid())return false;
@@ -1814,12 +1816,13 @@ export class ComputerSession {
   }
 
   /** Viewport PNG whose output pixels are valid for one frame-bound click. */
-  observePageFrame(ref: string, signal?: AbortSignal): Promise<ComputerResult> {
+  observePageFrame(ref: string, signal?: AbortSignal,streamViewport=false): Promise<ComputerResult> {
     return this.queue(async () => {
       const entry = await this.webEntry(ref, signal);
       if (!("ref" in entry)) return entry;
       try {
-        const { frame, png, url, title, visual } = await entry.web!.request<{ frame: PageFrame; png: string; url: string; title: string; visual?: boolean }>("capturePageFrame", this.guardsDesktop && entry.owned && entry.disposable ? {senseCapable:true} : {}, signal);
+        const { frame, png, url, title, visual } = await entry.web!.request<{ frame: PageFrame; png: string; url: string; title: string; visual?: boolean }>("capturePageFrame", this.guardsDesktop && entry.owned && entry.disposable ?
+          {senseCapable:true,...(streamViewport && this.canReadPageFrame(ref)?{streamViewport:true}:{})} : {}, signal);
         const bytes = await pageFramePng(Buffer.from(png, "base64"), frame);
         const image: Content = { type: "image", data: bytes.toString("base64"), mimeType: "image/png" };
         await this.activity(entry, { kind: "inspect" }, signal, image);

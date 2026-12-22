@@ -7,6 +7,7 @@ export class ComputerStats {
     active: Set<string>; busy: number; since: number; first?: number; last?: number;
     scans:number; reads:number; gaps:number; longestGap:number;
     requestAt?:number; outputs:number; outputWait:number; longestWait:number; textStarts:number;
+    plans:{prepared:number;claimed:number;discarded:number;overlap:number};
   };
   private last?: string;
   quick(sample:import("./quick-commands.ts").QuickTiming) {
@@ -17,7 +18,11 @@ export class ComputerStats {
   start() {
     // Automatic continuations and retries can start another low-level run before agent_settled.
     this.run ??= { start: this.clock(), turns:0, requests:0, calls:0, errors:0, routeCalls:0, active:new Set(), busy:0, since:0, scans:0, reads:0, gaps:0, longestGap:0,
-      outputs:0, outputWait:0, longestWait:0, textStarts:0 };
+      outputs:0, outputWait:0, longestWait:0, textStarts:0,plans:{prepared:0,claimed:0,discarded:0,overlap:0} };
+  }
+  preflight(kind:"prepared"|"claimed"|"discarded",overlap:number){
+    const p=this.run?.plans;if(!p)return;
+    p[kind]++;if(kind==="claimed")p.overlap+=overlap;
   }
   turn() { if(this.run){this.run.turns++;this.run.requestAt=undefined;} }
   request() {
@@ -65,6 +70,8 @@ export class ComputerStats {
       `(longest ${Math.round(r.longestGap)} ms). Before first computer tool: ${Math.round(r.first-r.start)} ms; after last: ${Math.round(now-last)} ms. `+
       (r.outputs?`Request event to first text delta or tool start: ${r.outputs}/${r.requests} paired (${r.textStarts} text), `+
         `mean ${Math.round(r.outputWait/r.outputs)} ms, longest ${Math.round(r.longestWait)} ms. `:"First output timing unavailable. ")+
+      (r.plans.prepared || r.plans.discarded?`Preflight: ${r.plans.prepared} started, ${r.plans.claimed} claimed, ${r.plans.discarded} discarded; `+
+        `${r.plans.overlap} ms of claimed work before message end. Not verified effects or guaranteed savings. `:"")+
       "Intervals can overlap and include network, scheduling and other work; not pure inference time or billing.";
   }
   reset() { this.run=undefined;this.last=undefined; }
