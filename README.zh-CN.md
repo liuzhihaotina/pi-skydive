@@ -282,3 +282,30 @@ pi.cmd --no-session --no-extensions -e builtin:tool-search -e builtin:codemode -
 - `/computer-history status` 查看截图处理策略。快速模式下默认 `exact`，可用 `/computer-history off` 关闭本会话选项；`PI_COMPUTER_USE_HISTORY=0` 可移除入口，`compact` 需明确设置。历史局部图和编号不能用于定位输入。
 - 对于可信的本地开发目录，[可选的开发配置](docs/computer-resources.md#local-development-profile-and-idle-reload)支持通过类型检查后在空闲时重载。`/skydive status` 查看已加载的代码指纹、功能开关和监视状态。
 - 本地 `npm run typecheck` 和 **69 个相关测试文件的 2,054 项单测**通过。V18 的 Chrome 原回归两次在计划发出前记录到意外鼠标移动，无输入调用的对照也能复现。将浏览器启动页与测试页分开后，6 个用例均通过。V20 的 Edge 真机检查只完成了一部分。这不是全仓 CI 或全部软件兼容性证明。Windows 原生后台坐标点击仍可能返回 `unknown`，不能把浏览器成功当作该问题已解决。
+
+### 长期日常使用：配置一次
+
+如果某台机器把这份仓库作为日常 Pi 的 Computer Use 包，只配置 **一次**，以后无需每次启动都设置 `PI_COMPUTER_USE_FAST`：
+
+1. 在 `~/.pi/agent/settings.json` 中把 Computer Use 的包路径指向这个本地仓库，并确保**只有一份** Computer Use 副本。保留你原有的其他设置和凭据，不要用下面的片段覆盖整个文件：
+
+```json
+{
+  "packages": ["D:/你的路径/pi-skydive"],
+  "defaultTools": ["+codemode"]
+}
+```
+
+2. 在 `~/.pi/agent/pi-skydive-dev.json` 写入该仓库的绝对路径：
+
+```json
+{
+  "root": "D:/你的路径/pi-skydive",
+  "watch": true,
+  "list": true,
+  "workflow": true,
+  "stream": "serial"
+}
+```
+
+3. 之后直接启动普通的 `pi` 即可：它读取这个本地包和匹配的开发配置，快速模式自动开启，**不需要再设置 `PI_COMPUTER_USE_FAST=1`**。如果 Pi 进程此前已经打开，先结束当前电脑任务，再在空闲的交互会话执行 `/reload`，或退出并重启 Pi。重载会重新读取设置、包源和这个扩展；聊天记录仍在，但临时窗口认领、截图引用、内存中的工作流模板等会重置。在另一终端后设环境变量不会影响已运行的进程；如果旧进程环境里显式设置了 `PI_COMPUTER_USE_FAST=0`，它会覆盖开发配置，需要从取消该变量或设为 `1` 的终端重新启动。用 `/computer-mode` 和 `/skydive status` 核实。

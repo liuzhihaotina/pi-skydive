@@ -283,6 +283,33 @@ pi.cmd --no-session --no-extensions -e builtin:tool-search -e builtin:codemode -
 - For a trusted local checkout, the [optional development profile](docs/computer-resources.md#local-development-profile-and-idle-reload) supports type-checked reloads while idle. Use `/skydive status` to see the loaded revision, feature flags and watch state.
 - Local validation passed `npm run typecheck` and **2,054 unit tests across 69 relevant files**. The original V18 Chrome regression recorded two unexpected pre-plan moves. A passive control reproduced them without input calls; isolating browser launch from the test page passed all 6 cases. V20 live validation was partial on Edge. This is not the entire CI suite or proof of universal app support. Native Windows background point clicks may still return `unknown`; browser success does not resolve that limitation.
 
+### Permanent daily setup: configure once
+
+For a machine that uses this checkout as its daily Pi package, do this **once** instead of setting `PI_COMPUTER_USE_FAST` for every launch:
+
+1. In `~/.pi/agent/settings.json`, point the Computer Use entry to this checkout and keep **only one** Computer Use copy. Keep your other settings and credentials; do not replace the whole file with this excerpt:
+
+```json
+{
+  "packages": ["D:/path/to/pi-skydive"],
+  "defaultTools": ["+codemode"]
+}
+```
+
+2. Create `~/.pi/agent/pi-skydive-dev.json` with the absolute path of that checkout:
+
+```json
+{
+  "root": "D:/path/to/pi-skydive",
+  "watch": true,
+  "list": true,
+  "workflow": true,
+  "stream": "serial"
+}
+```
+
+3. On the next startup, normal `pi` reads that package and profile; fast mode is on automatically and no `PI_COMPUTER_USE_FAST=1` is needed. For an already running Pi process, finish active computer work, then either run `/reload` in an idle interactive session or quit and restart Pi. Pi reloads settings, package sources and this extension; the chat history remains, but temporary window claims, observations and in-memory templates reset. Setting an environment variable in another terminal cannot change an already running process. If the process inherited `PI_COMPUTER_USE_FAST=0`, that explicit value still overrides the profile; restart from a shell where it is unset or `1`. Confirm with `/computer-mode` and `/skydive status`.
+
 ---
 
 ## Upstream README
