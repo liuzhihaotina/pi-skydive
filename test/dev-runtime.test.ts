@@ -22,8 +22,11 @@ test('only the matching local checkout opts in; no arbitrary profile handlers or
 test('development settings are local, explicit process overrides still win',()=>{
   expect(devFeatures(undefined,{})).toEqual({fast:false,list:false,workflow:false,stream:'off'});
   expect(devFeatures(profile,{})).toEqual({fast:true,list:true,workflow:true,stream:'serial'});
+  expect(devFeatures(undefined,{PI_COMPUTER_USE_FAST:'1'})).toEqual({fast:true,list:false,workflow:true,stream:'off'});
   expect(devFeatures(profile,{PI_COMPUTER_USE_FAST:'0'})).toEqual({fast:false,list:false,workflow:false,stream:'off'});
   expect(devFeatures(profile,{PI_COMPUTER_USE_LIST:'0',PI_COMPUTER_USE_STREAM:'1'})).toEqual({fast:true,list:false,workflow:true,stream:'overlap'});
+  expect(devFeatures({...profile,workflow:false,list:false},{PI_COMPUTER_USE_FAST:'1'})).toEqual({fast:true,list:false,workflow:false,stream:'serial'});
+  expect(devFeatures(undefined,{PI_COMPUTER_USE_FAST:'1',PI_COMPUTER_USE_WORKFLOW:'0'})).toEqual({fast:true,list:false,workflow:false,stream:'off'});
 });
 
 async function fixture(mode='tui'){

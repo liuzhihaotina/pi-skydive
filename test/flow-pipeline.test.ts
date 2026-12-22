@@ -16,9 +16,15 @@ test('bounded reuse accepts the opt-in but management commands and generic plans
   for(const request of [{...base,pipeline:true},{...base,ahead:[]},{...base,steps:[{...base.steps[0],pipeline:true}]},
     {...base,steps:[{...base.steps[0],readyHint:true}]},{...base,steps:[{...base.steps[0],nextSatisfied:true}]}])expect(()=>flowRequest(request)).toThrow();
 });
-for(const pipeline of [false,1,'true',{},[],{click:true},null])test(`strict opt-in, never options or code: ${JSON.stringify(pipeline)}`,()=>{
+for(const pipeline of [1,'true',{},[],{click:true},null])test(`reject invalid pipeline option, never options or code: ${JSON.stringify(pipeline)}`,()=>{
   expect(()=>workflowRequest({...base,workflow:{action:'learn',pipeline}})).toThrow();
   expect(()=>workflowRequest({...reuse,workflow:{...reuse.workflow,pipeline}})).toThrow();
+});
+test('lookahead is enabled by default for eligible workflows; explicit false keeps serial',()=>{
+  expect(workflowRequest({...base,workflow:{action:'learn'}})).toMatchObject({pipeline:true});
+  expect(workflowRequest({...base,workflow:{action:'once',pipeline:false}})).toMatchObject({pipeline:false});
+  expect(workflowRequest({...reuse,workflow:{action:'reuse',window,id}})).toMatchObject({pipeline:true,id,window});
+  expect(workflowRequest({...reuse,workflow:{action:'reuse',window,id,pipeline:false}})).toMatchObject({pipeline:false,id,window});
 });
 for(const patch of [{action:'start'},{timeout_ms:2000},{stable:1},{steps:base.steps.slice(0,1)},
   {steps:[{...base.steps[0],action:'enter'},base.steps[1]]},{steps:[{...base.steps[0],target:{role:'button',name:'Delete'}},base.steps[1]]},

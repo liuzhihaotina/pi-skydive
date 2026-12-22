@@ -877,7 +877,7 @@ export function registerComputerTools(pi: ExtensionAPI, resources: ComputerResou
   if (resources.fast) pi.registerTool({
     ...common, name: "computer_flow", label: "Window flow", annotations: inputAnnotations,
     description: "Run a verified plan on a local session-opened Windows window or disposable page. Choose steps for controls, visual for guarded pixels (search_px to relocate, shape with within for a computer_vision candidate), or observe for a read-only event monitor. Use run or start then wait by id. Low-risk actions only. Stop on incomplete results; never replay a prefix."+
-      (resources.workflows?" Safe-only workflow: run with workflow.action learn or once and a verified status chain. Match by window without input. Reuse with the latest id, same window and fresh search value; no implicit permission. Optional workflow.pipeline checks one adjacent button during verification; no early input. Forget by id and window.":""),
+      (resources.workflows?" Safe-only workflow: run with workflow.action learn or once and a verified status chain. Match by window without input. Reuse with the latest id, same window and fresh search value; no implicit permission. Workflow.pipeline checks one adjacent button during verification by default for eligible chains; set false for serial. No early input. Forget by id and window.":""),
     parameters: resources.workflows?workflowParameters:flowParameters,
     async execute(_id, params, signal, _update, ctx) {
       try {

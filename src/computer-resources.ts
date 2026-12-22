@@ -2080,7 +2080,7 @@ export class ComputerResources {
         const budget=Math.floor(limit-(performance.now()-started));
         if(budget<500)throw new ComputerRequestError("Insufficient workflow budget.");
         const result=await this.boundFlow({action:"run",observation:computerSource("observation",id),steps,stable:2,timeout_ms:budget},cwd,cancel,
-          undefined,false,{template,proof,query,pipeline:"pipeline" in p && p.pipeline===true});
+          undefined,false,{template,proof,query,pipeline:!("pipeline" in p) || p.pipeline!==false});
         result.elapsed_ms=Math.ceil(performance.now()-started);
         if(result.pipeline)this.pipelineStats?.(result.pipeline);
         if(!live() || !verifiedRun(result,steps.length,backend)){

@@ -5,7 +5,7 @@ import {StringEnum} from "./string-enum.ts";
 import {flowParameters,type FlowReceipt,type FlowRequest} from "./window-flow.ts";
 
 const value=Type.String({minLength:1,maxLength:80,description:"A new non-sensitive search term. Not kept in the workflow."});
-const pipeline=Type.Optional(Type.Literal(true,{description:"Use one approved next-button readiness check alongside result verification. No early input. Per run only."}));
+const pipeline=Type.Optional(Type.Boolean({description:"Lookahead is enabled by default for eligible workflows. Set false for serial verification. No early input. Per run only; not stored with the template."}));
 const ref={id:Type.String({pattern:"^[a-f0-9-]{36}$"}),window:Type.String({minLength:1,maxLength:256})};
 export const workflowParameters=Type.Object({...flowParameters.properties,workflow:Type.Optional(Type.Union([
   Type.Object({action:StringEnum(["once","learn"] as const),pipeline},{additionalProperties:false}),
@@ -23,8 +23,8 @@ export interface WorkflowGuard extends WorkflowSurface {
   proof:string;index:number;before:string;query?:string;
 }
 export interface WorkflowNote {state:"learned"|"reused"|"once"|"exhausted";id?:string;uses:number;buttons:string[];parameterized:boolean}
-export type WorkflowInput={action:"learn"|"once";observation:string;template:Blueprint;query?:string;pipeline?:true}|
-  {action:"reuse";window:string;id:string;value?:string;pipeline?:true}|{action:"forget";window:string;id:string}|{action:"match";window:string};
+export type WorkflowInput={action:"learn"|"once";observation:string;template:Blueprint;query?:string;pipeline:boolean}|
+  {action:"reuse";window:string;id:string;value?:string;pipeline:boolean}|{action:"forget";window:string;id:string}|{action:"match";window:string};
 export type WorkflowMatch={state:"matched";id:string;uses:number;buttons:string[];parameterized:boolean;field?:string;states:string[]};
 const fail=():never=>{throw Error("Unsupported workflow. Use a named search or preview chain, exact state changes and a fresh scope.");};
 function term(input:unknown){
@@ -51,7 +51,7 @@ export function workflowRequest(raw:unknown):WorkflowInput {
   if(w.action==="forget" || w.action==="reuse" || w.action==="match"){
     if(p.steps!==undefined || p.observation!==undefined)return fail();
     if("value" in w)term(w.value);
-    return w;
+    return w.action==="reuse"?{...w,pipeline:w.pipeline!==false}:w;
   }
   if(!p.steps || p.steps.length<2 || p.steps.length>4 || !p.observation)return fail();
   const steps=p.steps.slice();
@@ -75,7 +75,7 @@ export function workflowRequest(raw:unknown):WorkflowInput {
     if(!outcomes.includes(result) || after.text===start.text || results.includes(result))return fail();
     previous=after.text;buttons.push(label);results.push(result);
   }
-  return {action:w.action,observation:p.observation,query,...(w.pipeline?{pipeline:true as const}:{}),template:{field,buttons,status:start.status,initial:start.text,results}};
+  return {action:w.action,observation:p.observation,query,pipeline:w.pipeline!==false,template:{field,buttons,status:start.status,initial:start.text,results}};
 }
 export function instantiate(t:Blueprint,query?:string){
   if(!!t.field!==(query!==undefined))return fail();

@@ -207,7 +207,7 @@ npm.cmd run test:live -- test/live/wake.live.ts --maxWorkers=1 --bail=1 --report
 
 ### V24：核验当前动作时，提前检查下一个控件
 
-已批准的 SAFE 工作流可以在 `workflow` 内加 `pipeline:true`。只并行处理下一按钮的**只读条件**。下一步仍须重新检查就绪状态、派发前独立复核，动作完成后再核验两次。不会提前执行模型尚未输出完的指令。选项仅本次有效，不写进模板。
+已批准的 SAFE 工作流对符合条件的使用默认开启预检。只并行处理下一按钮的**只读条件**；在 `workflow` 内传 `pipeline:false` 可改为串行核验。下一步仍须重新检查就绪状态、派发前独立复核，动作完成后再核验两次。不会提前执行模型尚未输出完的指令。选项仅本次有效，不写进模板。下方数字测试时显式请求了预检，现在同一检查为默认行为。
 
 真实 Pi RPC 和本机脚本化提供方，临时页面先填一次输入框、点击一次搜索，等待 160 ms 的延迟更新，再点击一次预览。Chrome 和 Edge 换序对照，每格 6 个样本，不含启动、夹具复位和清理。各方案均为 2 次提供方请求。Windows 另用双按钮临时窗口，结果延迟 340 ms，每种策略 6 个样本；耗时含新一轮初读，不经过 Pi RPC。
 
@@ -269,13 +269,16 @@ pi.cmd --no-session --no-extensions -e builtin:tool-search -e builtin:codemode -
 
 - 启动后先用 `/computer-mode` 核对权限，建议用 `/computer-mode safe` 在一次性窗口体验。快速模式不授予额外权限。启用急停时，1 秒内连续按 3 次 Esc 停止输入。SAFE 是窗口所有权限制，不是操作系统沙箱。
 - `PI_COMPUTER_USE_FAST=1` 开启实验工具；关闭它不等于回退所有底层修复。`/computer-stats` 展示最近一次已结束任务的时间、工具占用和调用间隙；间隙还可能包含调度、网络、其他工具和用户等待。
+- **`PI_COMPUTER_USE_FAST=1` 是什么：** 它是启动 Pi 时的进程环境变量，不是 Pi 的斜杠命令，也不是 YOLO 开关。它只启用快速试用工具，不授予额外窗口权限，也不改变 SAFE。必须在启动 `pi` 的同一 PowerShell 中提前设置；它只对从该终端启动的进程生效。若要对当前 Windows 用户持久化，执行 `[Environment]::SetEnvironmentVariable('PI_COMPUTER_USE_FAST','1','User')`，然后退出并重新打开 Pi。在某个终端设为 `'0'` 可关闭该终端的启动开关。匹配的 `pi-skydive-dev.json` 开发配置会让快速模式默认开启；显式 `PI_COMPUTER_USE_FAST=0` 可覆盖它。
+- **新机器或新会话：** 先克隆仓库并执行上面的安装准备命令，再在该 PowerShell 中设置 `$env:PI_COMPUTER_USE_FAST='1'` 后启动新的 Pi 进程；或设置用户环境变量后重新打开 Pi。已在运行的 Pi 不会读取终端后来修改的环境变量，环境变更需要重启；源码更新用 `git pull --ff-only` 后重启，或使用可选开发配置的空闲重载。默认安全优化不需要开发配置或额外功能开关。启动后用 `/computer-mode` 确认当前为 SAFE；只有用户本人可以输入 `/computer-mode yolo`。
+- 快速模式下默认启用推荐的非特权性能优化：兼容模型的单步降档、精确历史截图去重、工作流预检查与视觉循环检测。它们不增加任何权限。启动前设置 `PI_COMPUTER_USE_PACE=0`、`PI_COMPUTER_USE_HISTORY=0` 或 `PI_COMPUTER_USE_WORKFLOW=0` 可对该进程关闭；`/computer-pace off` 与 `/computer-history off` 可关闭前两项的本会话选项。审批前流式预检和列表滚动仍需明确开启。
 - 已有个人窗口的 `computer_scan` 仅支持在已有权限和认领条件下读取指定区域；连续预览只对本会话打开的临时页面生效。不要批量执行登录、发送、付款、授权或其他账号变更。OCR 结果可能有误，重要数字应对照原图。
 - 本会话已新开一个符合条件的窗口时，在 Pi 输入 `/computer-quick on`，再单独输入 `往下滚动`、`再滚一点`、`上一个标签页` 或 `放大页面`。用 `/computer-quick off` 关闭。默认不开启，闲置 120 秒失效，不控制已有个人窗口。切标签和临时视口缩放只支持受控的临时浏览器。
 - 需要边等待边观察时，对符合条件的自有窗口使用 `computer_read`，指定 `views:["image","sense"]` 或 `views:["page-image","sense"]`。`computer_sense` 只返回事件，不产生新的输入权限。重新读取窗口会结束观察，效果不明时不要重发。
 - 流式预检**默认关闭**。只在可信会话中使用非敏感测试数据，在上述启动命令之前设置 `$env:PI_COMPUTER_USE_STREAM = '1'`。对已授权图像的本机 OCR 可能在工具最终审批**之前**启动，但不提前执行输入或返回识别结果。不希望提前处理图像就不要开启。
-- 工作流**默认关闭**。在 SAFE 下做独立试验时，启动前设置 `$env:PI_COMPUTER_USE_WORKFLOW = '1'`。每次运行均须有本次授权。模板仅适用于当前会话、原窗口和原文档，不是通用宏录制器，也不授权任何敏感操作。
+- 快速模式下工作流默认启用；启动前设置 `$env:PI_COMPUTER_USE_WORKFLOW = '0'` 可关闭。它仍要求 SAFE、自有会话窗口和每次运行的明确授权。模板仅适用于当前会话、原窗口和原文档，不是通用宏录制器，也不授权任何敏感操作。符合条件的流水线预检默认开启；在 `workflow` 内传 `pipeline:false` 可改为串行核验。
 - 连续读取**默认关闭**。启动前设置 `$env:PI_COMPUTER_USE_LIST = '1'` 才能使用 `computer_scan.list`。不会点击、打字或打开详情。已有原生窗口的滚动还需要用户单独指定一次性的区域和向下滚动预算；这部分权限逻辑用模拟驱动验证，未在个人账号上实测。
-- [单次推理降档](docs/computer-resources.md#one-step-reasoning-pace-windows-fast-trial)可在空闲时用 `/computer-pace status`、`/computer-pace on` 和 `/computer-pace off` 查看或切换。仅匹配的开发配置默认开启。`PI_COMPUTER_USE_PACE=0` 可在启动时移除该选项。
-- `/computer-history status` 查看截图处理策略。开发配置默认 `exact`，可用 `/computer-history off` 关闭。无开发配置时默认关闭。历史局部图和编号不能用于定位输入。
+- [单次推理降档](docs/computer-resources.md#one-step-reasoning-pace-windows-fast-trial)可在空闲时用 `/computer-pace status`、`/computer-pace on` 和 `/computer-pace off` 查看或切换。快速模式下，兼容模型按声明执行单个简单视觉后续时默认开启。`PI_COMPUTER_USE_PACE=0` 可在启动时移除该选项。
+- `/computer-history status` 查看截图处理策略。快速模式下默认 `exact`，可用 `/computer-history off` 关闭本会话选项；`PI_COMPUTER_USE_HISTORY=0` 可移除入口，`compact` 需明确设置。历史局部图和编号不能用于定位输入。
 - 对于可信的本地开发目录，[可选的开发配置](docs/computer-resources.md#local-development-profile-and-idle-reload)支持通过类型检查后在空闲时重载。`/skydive status` 查看已加载的代码指纹、功能开关和监视状态。
 - 本地 `npm run typecheck` 和 **69 个相关测试文件的 2,054 项单测**通过。V18 的 Chrome 原回归两次在计划发出前记录到意外鼠标移动，无输入调用的对照也能复现。将浏览器启动页与测试页分开后，6 个用例均通过。V20 的 Edge 真机检查只完成了一部分。这不是全仓 CI 或全部软件兼容性证明。Windows 原生后台坐标点击仍可能返回 `unknown`，不能把浏览器成功当作该问题已解决。

@@ -104,7 +104,7 @@ test.skipIf(!enabled)("local SAFE native flow: verified actions, interruption an
             ["learn","reuse","move","rename","relearn","duplicate"];
           for(const kind of kinds){
             if(human.stopped)throw Error("human_stop: no more native test work");
-            const pipeline=pipelineTrial && kind!=="reuse"?{pipeline:true}:{};
+            const pipeline=pipelineTrial && kind!=="reuse"?{pipeline:true}:{pipeline:false};
             events.length=sent.length=times.length=walks=screenshots=0;
             if(kind!=="learn"){
               child!.stdin!.write(kind+"\n");

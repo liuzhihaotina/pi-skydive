@@ -146,15 +146,15 @@ async function fixture(){
   return {r,cfg,learn,win,driver,activity,cwd,human,observation};
 }
 
-test("one lookahead can replace a readiness walk but not the final fresh token; never stored in a learned template",async()=>{
+test("lookahead defaults on for a workflow and can replace one readiness walk; explicit false keeps serial and it is never stored",async()=>{
   const f=await fixture();
   try{
     const start=f.cfg.serial;
-    const learned=await f.r.flow({...base,steps:buttons,observation:f.observation,workflow:{action:"learn",pipeline:true}},f.cwd);
+    const learned=await f.r.flow({...base,steps:buttons,observation:f.observation,workflow:{action:"learn"}},f.cwd);
     expect(learned.outcome).toBe("verified");expect(learned.pipeline).toEqual({probes:2,shared:1,discarded:0});
     expect(learned.samples).toBe(7);expect(f.cfg.trace).toEqual([`w${start+3}:1`,`w${start+7}:2`]);
     const prior=f.cfg.serial;f.cfg.status="Idle";await f.r.finishTurn(false);
-    const again=await f.r.flow({action:"run",workflow:{action:"reuse",window:f.win.source,id:learned.workflow!.id}},f.cwd);
+    const again=await f.r.flow({action:"run",workflow:{action:"reuse",window:f.win.source,id:learned.workflow!.id,pipeline:false}},f.cwd);
     expect(again.pipeline).toBeUndefined();expect(again.samples).toBe(8);expect(f.cfg.serial-prior).toBe(11);
   }finally{await f.r.closeAll();}
 });

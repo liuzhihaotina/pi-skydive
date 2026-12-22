@@ -127,9 +127,9 @@ test.skipIf(!enabled)("SAFE Pi RPC: learn once, replay on a new search term, sto
       const prefix=`const r=await tools.computer_read({path:'${windowName}',views:['dom']});const id=/Observation: (computer:[a-zA-Z0-9_/-]+)/.exec(r)?.[1];if(!id||!r.includes('(safe)'))throw Error('No fresh SAFE DOM');`;
       const complete=(command:string)=>`const result=await tools.computer_flow(${command});text({outcome:result.outcome,verified:result.verified_steps,workflow:result.workflow});`;
       const code=kind==='match'||kind==='forget'?[complete(JSON.stringify({action:'run',workflow:{action:kind,window:windowName,...(kind==='forget'?{id:saved}:{})}}))]:
-        isReuse?[complete(JSON.stringify({action:'run',workflow:{action:'reuse',window:windowName,id:kind==='old'?old:saved,value:word,...(pipeline?{pipeline:true}:{})}}))]:
+        isReuse?[complete(JSON.stringify({action:'run',workflow:{action:'reuse',window:windowName,id:kind==='old'?old:saved,value:word,pipeline}}))]:
         kind==='step'?steps.map(step=>prefix+complete(`{action:'run',observation:id,stable:2,steps:${JSON.stringify([step])}}`)):
-        [prefix+complete(`{action:'run',observation:id,workflow:{action:'${kind}'${pipeline?',pipeline:true':''}},steps:${JSON.stringify(steps)}}`)];
+        [prefix+complete(`{action:'run',observation:id,workflow:${JSON.stringify({action:kind,pipeline})},steps:${JSON.stringify(steps)}}`)];
       const {total,tools,flows,errors}=await run(code,pause);await sleep(60);
       const details=flows.map(e=>e.result?.details),last=details.at(-1),attempts=details.reduce((n,f)=>n+(f?.action_attempts?.length??0),0);
       const tags=log.map(e=>e.replace('-'+word,''));

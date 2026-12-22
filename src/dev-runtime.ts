@@ -28,8 +28,11 @@ export async function devProfile(agentDir:string,root=devRoot):Promise<DevProfil
 export function devFeatures(profile:DevProfile|undefined,env:NodeJS.ProcessEnv=process.env){
   const fast=(env.PI_COMPUTER_USE_FAST??(profile?"1":"0"))==="1";
   const stream=env.PI_COMPUTER_USE_STREAM??(profile?.stream==="overlap"?"1":profile?.stream);
-  return {fast,list:fast && (env.PI_COMPUTER_USE_LIST??(profile?.list?"1":"0"))==="1",
-    workflow:fast && (env.PI_COMPUTER_USE_WORKFLOW??(profile?.workflow?"1":"0"))==="1",
+  // Recommended, non-privileged performance features default on in fast mode.
+  // Workflow is available without a development profile; list scrolling stays
+  // opt-in. A named development profile may still explicitly disable either.
+  return {fast,list:fast && (env.PI_COMPUTER_USE_LIST??(profile?(profile.list?"1":"0"):"0"))==="1",
+    workflow:fast && (env.PI_COMPUTER_USE_WORKFLOW??(profile?(profile.workflow?"1":"0"):"1"))==="1",
     stream:fast && stream==="1"?"overlap" as const:fast && stream==="serial"?"serial" as const:"off" as const};
 }
 

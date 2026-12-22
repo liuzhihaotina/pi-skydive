@@ -99,9 +99,12 @@ export default async function computerUse(pi: ExtensionAPI): Promise<void> {
     provider.resources.pipelineStats=stats.lookahead.bind(stats);
     const history=process.env.PI_COMPUTER_USE_HISTORY;
     if(history===undefined || history==="1" || history==="compact")
-      registerVisualHistory(pi,provider.resources,humanStop,stats,history==="compact"?"compact":history==="1" || profile?"exact":"off");
+      registerVisualHistory(pi,provider.resources,humanStop,stats,history==="compact"?"compact":"exact");
     const pace=process.env.PI_COMPUTER_USE_PACE;
-    if(pace===undefined || pace==="1")registerComputerPace(pi,provider.resources,humanStop,stats,pace==="1" || !!profile);
+    // Fast mode's simple, explicitly marked visual decisions use the lower
+    // effort by default. PI_COMPUTER_USE_PACE=0 removes the feature entirely;
+    // /computer-pace off is the session-level opt-out.
+    if(pace===undefined || pace==="1")registerComputerPace(pi,provider.resources,humanStop,stats,true);
     if(features.list)
       registerListLease(pi,provider.resources.enableLists(),getMode,humanStop,t=>provider.resources.listGrantTarget(t));
     if(features.workflow){
