@@ -32,6 +32,24 @@ class ScrollWindow : Form {
         var g=e.Graphics;
         g.FillRectangle(Brushes.DarkSlateBlue,0,0,760,38);
         g.DrawString("V15   /   Test catalogue",Font,Brushes.White,25,6);
+        if(scene.StartsWith("list-")){
+            var names=new string[]{"Atlas","Maple","River","Cedar","Delta","Storm","Oak","Azure","Pine","Polar"};
+            var teams=new string[]{"Robotics","Vision","Data","Control","Speech","Platform","Planning"};
+            g.SetClip(new Rectangle(24,50,700,385));
+            using(var font=new Font("Segoe UI",23,FontStyle.Regular,GraphicsUnit.Pixel))
+            for(int i=0;i<30;i++){
+                int y=55+i*72-offset;
+                if(y < -20 || y>435)continue;
+                int no=scene=="list-duplicate" && i==12?2:i;
+                using(var icon=new SolidBrush(Color.FromArgb(34+no*51%160,54+no*71%130,45+no*37%185)))
+                    g.FillRectangle(icon,35,y+17,32,32);
+                g.DrawString(names[no%10],font,Brushes.Black,83,y+15);
+                g.DrawString(teams[no%7],font,Brushes.Black,245,y+15);
+                g.DrawString((25+no).ToString()+"K",font,Brushes.Black,527,y+15);
+                g.DrawLine(Pens.LightGray,28,y+68,718,y+68);
+            }
+            g.ResetClip();return;
+        }
         g.SetClip(new Rectangle(10,40,735,430));
         for(int i=0;i<24;i++){
             int y=42+(i-5)*41-offset;
@@ -50,7 +68,11 @@ class ScrollWindow : Form {
     }
     protected override void OnMouseWheel(MouseEventArgs e){
         count++;
-        if(scene=="flash")indicator=true;
+        if(scene.StartsWith("list-")){
+            if(scene!="list-ignored")offset+=-Math.Sign(e.Delta)*(scene=="list-reverse"?-72:scene=="list-fraction"?61:72);
+            if(scene=="list-resize")Width+=8;
+        }
+        else if(scene=="flash")indicator=true;
         else if(scene!="ignored")offset+=-Math.Sign(e.Delta)*(scene=="reverse"?-66:scene=="repeat"?23:66);
         Refresh(); log.WriteLine("wheel "+count+" "+offset+" "+e.Delta);
     }

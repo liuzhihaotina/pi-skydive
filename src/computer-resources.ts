@@ -27,6 +27,8 @@ import { WindowsInk } from "./vision-ocr.ts";
 import { PreviewScan, ScanReader, scanRequest, type ScanItem } from "./visual-scan.ts";
 import { RegionObserver } from "./visual-memory.ts";
 import { senseRequest, VisualSense, type SenseGrab, type SenseReport } from "./visual-sense.ts";
+import { listRequest,readVisualList,type ListReport } from "./visual-list.ts";
+import { ListLease } from "./list-lease.ts";
 import { PlanningStream, type Projection, type StreamPlan } from "./stream-plan.ts";
 import type { PageFrame } from "./web-geometry.ts";
 import { checkedName, type ProcessHealth } from "./machine-host.ts";
@@ -411,6 +413,17 @@ export class ComputerResources {
   private readonly sandboxWork = new Map<string, { summary: string; startedAt: number }>();
 
   private readonly flows = new WindowFlows();
+  lists?:ListLease;
+  enableLists(){
+    if(!this.fast || this.lists)throw Error("List trial unavailable");
+    return this.lists=new ListLease();
+  }
+  listGrantTarget(address:string){
+    const a=this.address(address);
+    if(this.getMode()!=="yolo" || a.kind!=="window" || this.remoteWindow(a.ref) || this.routes.size || this.recognizing ||
+       this.drafts.size || this.flows.pending().length || this.local?.listTarget(a.ref)!=="existing")return;
+    return a.ref;
+  }
   workflows?:WorkflowMemory;
   enableWorkflows(){
     if(!this.fast || this.workflows)throw Error("Workflows unavailable");
@@ -461,7 +474,7 @@ export class ComputerResources {
   }
   cancelFlows(clear = false) {
     this.flowEpoch++; // Invalidate a start still resolving the observation's owner.
-    this.stream?.discard();
+    this.stream?.discard();this.lists?.clear();
     this.local?.cancelPopups();
     this.recognizing?.abort(); this.pins.clear(); this.ink.close();
     for (const draft of this.drafts.values()) draft.abort();
@@ -1242,7 +1255,7 @@ export class ComputerResources {
   }
   private async deleteAt(address: ComputerAddress, cwd: string, force: boolean, signal?: AbortSignal): Promise<ComputerResult> {
     if (address.kind === "window") {
-      this.workflows?.clear(address.ref);
+      this.workflows?.clear(address.ref);this.lists?.clear();
       if(this.sensing?.ref===address.ref)await this.releaseSense(this.sensing,true);
       const session = await this.sessionFor(cwd, { window_ref: address.ref }, signal);
       this.retireWindow(address.ref);
@@ -1268,7 +1281,7 @@ export class ComputerResources {
   /** Take a window for this agent, or release it, so other agents' input into it is refused or allowed again. The receipt names its machine. */
   async claim(address: ComputerAddress, cwd: string, take: boolean, signal?: AbortSignal): Promise<ComputerResult> {
     if (address.kind !== "window") throw new ComputerRequestError("computer_window needs a window address from Search, Read or a name.");
-    if(!take)this.workflows?.clear(address.ref);
+    if(!take){this.workflows?.clear(address.ref);this.lists?.clear();}
     if(!take && this.sensing?.ref===address.ref)await this.releaseSense(this.sensing,true);
     const place = this.place(address);
     const session = await this.sessionFor(cwd, { window_ref: address.ref }, signal);
@@ -1482,6 +1495,46 @@ export class ComputerResources {
       valid = () => this.grantsAuthority(address) && local.windowFrame(window) === frame && local.holdsObservation(window,address.ref) && local.canReadReceipt(window);
     }
     return {window,png,source,valid};
+  }
+
+  /** A visual list spends its grounding observation. No capture made by this
+   * run is entered in the public registry, and no OCR text becomes an action. */
+  async scanList(raw:unknown,cwd:string,signal?:AbortSignal):Promise<ListReport>{
+    const p=listRequest(raw),local=this.local,lease=this.lists,mode=this.getMode(),epoch=this.flowEpoch;
+    if(!this.fast || !lease || !local || !local.desktopActivity?.active || signal?.aborted)throw new ComputerRequestError("List scan unavailable.");
+    const source=this.visualSource(p.observation,local),ref=source.window,page=source.source.startsWith("frame:");
+    const origin=page?source.source.slice(6):source.source,kind=local.listTarget(ref);
+    if(!kind || page!==(kind==="page") || !source.valid() || this.remoteWindow(ref) || this.recognizing || this.sensing ||
+       this.routes.has(ref) || this.routes.has("*quick*") || this.flows.busy(ref) || this.drafts.has(ref))
+      throw new ComputerRequestError("A current claimed list window is required.");
+    this.checkFresh(ref);
+    const box=p.list.within,detents=p.list.detents??1;
+    const personal=kind==="existing" && p.list.max_scrolls>0;
+    const permission=personal?lease.spend(ref,cwd,box,detents*p.list.max_scrolls):()=>true;
+    const state=page?undefined:this.snapshot(origin).result.details;
+    if(state && (state.granularity!=="image" || state.captured?.ui || state.popup_hint))throw new ComputerRequestError("Explicit image only.");
+    const layout=state?captureLayout(state.state!,local.windowTarget(ref)!,local.windowFrame(ref)!.size):undefined;
+    const job=this.recognizing=new AbortController();this.routes.set(ref,job);
+    const timeout=AbortSignal.timeout(p.timeout_ms??20000),cancel=AbortSignal.any([timeout,job.signal,...(signal?[signal]:[])]);
+    const live=()=>this.local===local && epoch===this.flowEpoch && mode===this.getMode() && permission() &&
+      this.routes.get(ref)===job && !signal?.aborted && !job.signal.aborted && !!local.desktopActivity?.active && local.listTarget(ref)===kind;
+    try {
+      return await this.routeOwner.run(job,async()=>{
+        const owner=await this.route(cwd,{window_ref:ref},cancel);
+        if(owner.session!==local || !live() || !source.valid() || cancel.aborted)throw new ComputerRequestError("Stale list");
+        const port=local.listPort(ref,origin,layout,cancel,live,{x:box.x+Math.floor(box.width/2),y:box.y+Math.floor(box.height/2),
+          detents,count:p.list.max_scrolls});
+        this.retireWindow(ref);this.needsRead.add(ref);
+        const result=await readVisualList(p,source.png,port,this.ink.read,cancel);
+        if(!live() || !port.live())return {...result,items:[],rows:0,duplicates:0,unconfirmed:0,outcome:"cancelled" as const,
+          reason:local.desktopStopped?"human_stop: wait for the user to resume":"interrupted"};
+        return result;
+      });
+    }finally{
+      this.retireWindow(ref);this.needsRead.add(ref);
+      if(this.routes.get(ref)===job)this.routes.delete(ref);
+      if(this.recognizing===job)this.recognizing=undefined;
+    }
   }
 
   /** One observation for a sheet of regions, or one synchronous, fixed list of disposable page previews.

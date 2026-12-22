@@ -51,7 +51,8 @@ const tabs: Tab[] = [];
 let active: Tab | undefined;
 /** Only the latest viewport capture of this browser can ground a click. */
 interface FrameBinding { frame: PageFrame; tab: Tab; geometry: FrameGeometry[]; revision?: string; origin: string; capturedAt: number; spent?: boolean;
-  originalPng?: Buffer; probe?: {id:string;started:number;equal:boolean}; streamViewport?:boolean }
+  originalPng?: Buffer; probe?: {id:string;started:number;equal:boolean}; streamViewport?:boolean;
+  list?:"sample"|"sent"|"settle" }
 // Fingerprint only the local viewport PNG, before any display scaling. No pixels in the proof.
 const pngFingerprint=(png:Buffer)=>createHash("sha256").update(png).digest();
 let pageFrame: FrameBinding | undefined;
@@ -1174,11 +1175,48 @@ async function clickPageFrame(action: WebAction & { frameId?: string; senseProof
 
 /** Each visual tick inherits the original page frame's tab, document and exact scroll/zoom geometry.
  * Only the most recent fresh frame may be clicked, once. No locator, page history or snapshot read. */
-async function visualFrame(args: { origin:string; frameId?:string; point?:{ x:number; y:number }; relocated?:boolean; routed?:boolean; preview?:boolean; passive?:boolean }, signal: AbortSignal) {
+async function visualFrame(args: { origin:string; frameId?:string; point?:{ x:number; y:number }; relocated?:boolean; routed?:boolean; preview?:boolean; passive?:boolean;
+    list?:"sample"|"wheel"|"settle";detents?:number }, signal: AbortSignal) {
   const prior = pageFrame;
   const stop = () => ({ state:"stop", reason:"The page, viewport or visual frame changed." });
   if (!prior?.revision || prior.origin !== args.origin || prior.tab !== active || signal.aborted ||
       prior.revision !== flowRevision() || await pageBlocked(prior.tab) || signal.aborted) return stop();
+  if(args.list){
+    // Page geometry and hit testing are vetoes only. List content, registration
+    // and stopping decisions come from screenshots, never DOM text or scrollTop.
+    const tab=prior.tab,page=tab.page,view=prior.geometry[0];
+    const valid=()=>!signal.aborted && tab===active && !tab.dialog && prior.revision===flowRevision() && tabs.length===1 && !tab.opener && page.frames().length===1;
+    if(!valid() || prior.probe || prior.frame.id!==args.frameId || (prior.spent && !prior.list) || args.passive ||
+      prior.geometry.length!==1 || args.preview || args.relocated || args.routed)return stop();
+    if(args.list==="wheel"){
+      if(prior.list!=="sample" || !args.point || !Number.isInteger(args.detents) || args.detents!<1 || args.detents!>5)return stop();
+      const point=framePoint(args.point,prior.frame,view);
+      if(!point)return stop();
+      const safe=async()=>valid() && pageFrame===prior && !await pageBlocked(tab) &&
+        JSON.stringify(await readFrameGeometry(page))===JSON.stringify(prior.geometry) &&
+        await untilDialog(tab,page.evaluate(({x,y})=>{
+          const hit=document.elementFromPoint(x,y);
+          return !!hit && !hit.closest('input,textarea,select,option,iframe,object,video,audio,[contenteditable],[role=slider],[role=spinbutton],[inert],dialog');
+        },point))===true && valid() && pageFrame===prior && performance.now()-prior.capturedAt<250;
+      if(!await safe())return stop();
+      prior.list="sent";
+      try {
+        if(await untilDialog(tab,page.mouse.move(point.x,point.y))==="dialog" || !await safe())return {state:"unknown"};
+        if(await untilDialog(tab,page.mouse.wheel(0,args.detents!*100))==="dialog" || !valid())return {state:"unknown"};
+        return {state:"sent"};
+      }catch{return {state:"unknown"};}
+    }
+    if(args.point || args.detents!==undefined || (args.list==="settle" && prior.list!=="sent" && prior.list!=="settle"))return stop();
+    const started=performance.now(),shot=await capturePageFrame(),next=pageFrame;
+    if(!next || next.tab!==tab || !valid() || next.revision!==prior.revision || next.frame.width!==prior.frame.width ||
+        next.frame.height!==prior.frame.height || next.geometry.length!==1 || await pageBlocked(tab) || !valid()) {pageFrame=undefined;return stop();}
+    const geometry=next.geometry[0];
+    const expected=args.list==="settle"?{...view,scrollY:geometry.scrollY,revision:geometry.revision}:view;
+    if(JSON.stringify(expected)!==JSON.stringify(geometry)){pageFrame=undefined;return stop();}
+    next.origin=args.origin;next.spent=true;next.list=args.list;next.capturedAt=started;
+    return {frame:shot.frame,png:shot.png};
+  }
+  if(prior.list)return stop();
   if(args.passive){
     if(args.point || args.frameId || prior.spent || prior.frame.id!==args.origin || !prior.originalPng)return stop();
     const tab=prior.tab,view=JSON.stringify(prior.geometry);

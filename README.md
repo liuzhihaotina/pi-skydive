@@ -14,7 +14,7 @@ Pi Skydive is an experimental Windows desktop and browser automation extension f
 
 ## What changed
 
-V1–V19 are development milestones, not upstream npm releases. Reading text or locating a control does not grant permission to click it. A `delivered` receipt confirms delivery, not that the application did what the user intended.
+V1–V20 are development milestones, not upstream npm releases. Reading text or locating a control does not grant permission to click it. A `delivered` receipt confirms delivery, not that the application did what the user intended.
 
 | Stage | Change | Results and limits |
 | --- | --- | --- |
@@ -37,6 +37,7 @@ V1–V19 are development milestones, not upstream npm releases. Reading text or 
 | V17 | [Watch a window during planning](src/visual-sense.ts) and reject an old action after any observed change, even if the image returns to the original. | A transient signal was followed by a click in 6/6 unguarded cases and 0/10 guarded cases. This optional check adds latency. |
 | V18 | [Overlap local OCR with the end of a streamed reply](src/stream-plan.ts). One proposed scan or labelled canvas click; no speculative input. | 34 trusted single clicks and 12 exact reads across completed positive cases. No pointer events in 9 Chrome negative cases. The original Edge run stopped during setup of another case. |
 | V19 | [Reuse a verified search or preview workflow](src/workflow.ts) after a fresh check of the same window, controls and starting state. | In the three-step comparison, 4 → 2 provider requests and 6 → 1 computer tool calls. A hand-bundled script also used 2 requests. No action on a stored ID alone. |
+| V20 | [Read a visual list across screens](src/visual-list.ts). Register the overlap, OCR only newly revealed cells, and retain the positions of repeated records. | A 20-row synthetic list needed 5 verified wheel requests with no intermediate model turns. This reads visible cells, not unopened detail pages. |
 
 ## Benchmarks
 
@@ -110,6 +111,20 @@ On one disposable page per browser, each task fills a **new** term, clicks Searc
 
 With the added delay, reuse reduced the median by **24.42% vs. separate turns**, but only **1.23% vs. the full script**. On Edge alone it was 6.10% slower than the script. The single reuse call still reads the live interface internally. The separate-turn path lacks some of the extra identity checks of the other two. These are not cloud inference timings. [Browser cases](test/live/workflow.live.ts) · [Windows cases](test/live/native-flow.live.ts) · [Workflow contract](docs/computer-resources.md#verified-workflows-windows-fast-trial)
 
+### V20: continuous visual list reading
+
+Real Pi RPC, a scripted local provider and a synthetic English catalogue. Each strategy read 20 rows with 3 fields and made 5 downward scrolls. Medians use complete rotations only: 3 Chrome and 2 Edge runs per strategy. Browser startup, fixture reset and shutdown are excluded. There was no artificial provider delay.
+
+| Per task | Separate turns | Manual loop | Continuous list |
+| --- | ---: | ---: | ---: |
+| RPC prompt to settlement | 7,692 ms | 7,306 ms | 5,083 ms |
+| Provider HTTP requests | 6 | 2 | 2 |
+| Explicit computer tool calls | 10 | 10 | 2 |
+| Local frames including initial reads | 25 | 25 | 17 |
+| Local OCR calls | 40 | 40 | 21 |
+
+Continuous reading reduced the median by **33.92% vs. separate turns** and **30.43% vs. the manual loop**. Both reference paths used the same scanner, limited to one scroll per call; this is not an upstream comparison. The third Edge rotation was interrupted before its continuous run sent a wheel. It returned no text; the unpaired manual run (7,195 ms) is also excluded. A separate calibrated Chrome example read 80/80 fields on 20 mock Chinese job cards in 6,835 ms. This is not accuracy on a real recruitment site. [Test](test/live/visual-list.live.ts) · [Use and limits](docs/computer-resources.md#continuous-visual-lists-windows-fast-trial)
+
 ### Three detail panels: model round trips vs. local execution
 
 All three strategies used V14 with real Pi RPC, Codemode, disposable Chrome and local OCR. **The model provider was scripted.** Each strategy ran three times in rotating order. All 9 tasks passed, with 27/27 trusted clicks and corresponding completion events independently verified.
@@ -146,7 +161,8 @@ pi.cmd --no-session --no-extensions -e builtin:tool-search -e builtin:codemode -
 - For a short planning pause, request `computer_read` with `views:["image","sense"]` or `views:["page-image","sense"]` on an eligible session-opened window. `computer_sense` returns events, not new input authority. A fresh read ends the monitor. Do not retry uncertain input.
 - Streaming preflight is **off by default**. In a trusted session on non-sensitive test data only, set `$env:PI_COMPUTER_USE_STREAM = '1'` before the launch command above. Local OCR of the already authorized image may start **before** the final tool approval; no early input or result release. Omit this flag if that is inappropriate.
 - Workflows are **off by default**. For a private test in Safe mode, set `$env:PI_COMPUTER_USE_WORKFLOW = '1'` before launching. Each run needs fresh authorization. A template is local to this session, window and document. It is not a macro recorder or authorization for sensitive actions.
-- Local validation passed `npm run typecheck`, **1,401 unit tests across 62 relevant files** and 4 live regression files. This is not the entire CI suite or proof of universal app support. Native Windows background point clicks may still return `unknown`; browser success does not resolve that limitation.
+- Continuous reading is **off by default**. Set `$env:PI_COMPUTER_USE_LIST = '1'` before launch to expose `computer_scan.list`. It never clicks, types or opens details. A pre-existing native window requires a separate, user-only, one-shot rectangle and downward wheel budget for scrolling. That policy was tested with a simulated driver, not a personal account.
+- Local validation passed `npm run typecheck` and **1,527 unit tests across 63 relevant files**. V20 live validation was partial on Edge. This is not the entire CI suite or proof of universal app support. Native Windows background point clicks may still return `unknown`; browser success does not resolve that limitation.
 
 ---
 

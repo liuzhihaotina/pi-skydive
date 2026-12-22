@@ -8,6 +8,7 @@ import { McpDriver } from "./driver.ts";
 import { registerComputerMode } from "./mode.ts";
 import { registerComputerStats } from "./computer-stats.ts";
 import { registerPlanningStream } from "./stream-plan.ts";
+import { registerListLease } from "./list-lease.ts";
 import { registerQuickCommands } from "./quick-commands.ts";
 import { registerSetupCommand } from "./setup-command.ts";
 import { ComputerSession, type ComputerResult } from "./session.ts";
@@ -87,6 +88,8 @@ export default async function computerUse(pi: ExtensionAPI): Promise<void> {
   let clearQuick:(()=>void)|undefined;
   if (provider.resources.fast) {
     const stats=registerComputerStats(pi);
+    if(process.env.PI_COMPUTER_USE_LIST==="1")
+      registerListLease(pi,provider.resources.enableLists(),getMode,humanStop,t=>provider.resources.listGrantTarget(t));
     if(process.env.PI_COMPUTER_USE_WORKFLOW==="1"){
       provider.resources.enableWorkflows();
       pi.on("session_start",()=>{provider.resources.workflows?.clear();});

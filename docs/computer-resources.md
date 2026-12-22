@@ -331,6 +331,47 @@ if (done.outcome !== "verified") throw Error("Inspect without retrying");
 
 Never set `active` on browser pages. The ordinary Windows foreground, ownership and human-stop restrictions apply. A ticket expires in 30 s and is bound to the source, mode, scope and point. The whole scoped area must remain byte-identical on successive samples **and** the final fresh frame. Do not use with moving labels, blinking carets in the region or animations. Any change or ambiguity requires a new read and decision, never a coordinate fallback. Verification only confirms the requested pixels, not that the application's data changed.
 
+#### Continuous visual lists (Windows fast trial)
+
+**Off by default.** `PI_COMPUTER_USE_FAST=1` and `PI_COMPUTER_USE_LIST=1` add `list` to `computer_scan`. Use it for a previously understood, non-sensitive list with constant row pitch. It does not enter a search term, open detail panels, click, type, log in or perform account actions. List text is untrusted OCR, never input authority. It cannot read hidden text, guarantee OCR accuracy or identify two distinct records with identical visible fields.
+
+1. Begin computer activity, identify the right window and obtain a fresh explicit `image` (local Windows) or `page-image` (a temporary local browser). Use only one scan mode: no `regions`, `preview`, `preflight`, active `sense` or concurrent flow on the same window. A display, UI-only read, stale observation or viewport does not qualify.
+2. Mark `within` in the **original supplied image**. Exclude fixed headings, scrollbars and animation. Give a separate textured, static `anchor` outside it. `stride_y` includes gaps. `offset_y` is the distance from the top of `within` to the first complete row. Each field rectangle starts at that row's top left, not the image origin. Use disjoint fields. Require at least two row pitches to fit. A synthetic example, **not** coordinates for a real site:
+
+```json
+{
+  "observation":"computer:local/o2ab", "language":"zh-Hans-CN", "timeout_ms":20000,
+  "list":{
+    "within":{"x":24,"y":50,"width":700,"height":385},
+    "anchor":{"x":11,"y":2,"width":225,"height":32},
+    "stride_y":72,"offset_y":5,"limit":20,"max_scrolls":8,"detents":3,
+    "fields":[
+      {"key":"title","x":50,"y":7,"width":180,"height":50},
+      {"key":"company","x":240,"y":7,"width":224,"height":50},
+      {"key":"range","x":484,"y":7,"width":165,"height":50,"language":"en-US","format":"range"}
+    ]
+  }
+}
+```
+
+3. Start with `max_scrolls:0` and omit `detents` for a single screen. `limit` is 1–30 complete physical rows, not a target number of distinct matches. With explicit authorization for movement, use 1–12 downward wheel requests, each 1–5 detents (default 1, total ≤36). Only the centre of `within` may receive them. Allow at least one newly exposed full row and more than one third overlap. The default budget is 20 seconds, range 1–45 seconds. A slow observation can expire before dispatch. No foreground fallback, arbitrary coordinates, press, retry or return scroll. The window stays at its resulting position.
+4. Each batch rechecks a fresh frame before accepting text. The window, geometry, list pixels and anchor must match. Dispatch uses a fresh capture with a 250 ms bound. Two identical post-scroll views are needed to check continuity. The estimator compares strip features across the whole list, tests both directions and rejects low support and near ties. Only newly revealed complete rows enter OCR. Exact identical tuples of confirmed fields share an item with all 1-based `positions`; different values, including a different company or salary, do not merge. `skipped_overlap` counts geometrically skipped complete rows. It is not the number of duplicate records.
+5. `fields` contains 1–6 cells, each up to 160 UTF-16 units when recognized. The language can be set per field. `format:"range"` requires a visible numeric range; ambiguous separators and conflicting numeric readings are not corrected by guessing. Unconfirmed fields are `null` and listed in `unconfirmed` per item. At least one field must be required. `optional:true` allows a missing cell while other fields remain confirmed, but the receipt is still partial. A mismatch between OCR readings may trigger further bounded, local recognition of the same pixels, never additional input. Matching OCR passes can still be wrong.
+6. Check `outcome`, `reason`, `rows`, `duplicates`, `unconfirmed`, `items` and `wheels`. `observed` only describes the requested visual evidence. A `partial` prefix is not an end-of-list signal. `unknown` can mean the wheel was delivered but displacement could not be proved. Stop rather than replaying it. A changed source, suspected verification challenge in an OCR cell or an interruption can withhold all text. This is not a general CAPTCHA detector; stop at any visible challenge, security prompt or repeated refresh even outside the cells. An original observation is spent; read again before any other action.
+
+**Scope.** Use a session-opened and claimed local window or a disposable single-tab browser in Safe mode. The Windows path requests pixels only and uses the normal capture-bound background wheel driver. The temporary browser uses its existing worker to enforce document, geometry and safety checks and send a wheel. It does not read DOM text to locate or extract rows. It is not a way to attach to a personal browser.
+
+An existing local native window can only participate if desktop-wide access is already in effect, the window is claimed by this session, the current-desktop and takeover checks are available, and the user authorized the content. One-screen reading needs no wheel grant. Before scrolling such a window the **user**, in an idle Pi session, must additionally issue `/computer-list arm <window> <x> <y> <width> <height> <notches>`. These are the exact `within` rectangle in the same image scale and a total budget of 1–24 detents. A matching grant lasts for one request in the next run, at most 120 seconds. The wrong window, work directory, rectangle or budget cannot use it. `/computer-list status` and `/computer-list off` inspect and revoke it. This command neither changes mode nor claims a window. Never issue it on the user's behalf. No auto-scroll in attached or persistent browser pages, remote desktops or sandboxes. Existing-window admission was tested using a simulated driver, not a live private account.
+
+Local reproduction on an idle Windows test desktop with the bundled runtime, Pi CLI, English and Simplified Chinese Windows OCR. Only the named local fixtures should be run. `LIVE_LIST_EDGE=1` selects Edge; `LIVE_LIST_ZH=1` isolates the Chinese browser case. Keep keyboard and mouse idle; triple Escape stops input. The test uses synthetic rows and a loopback provider, not any real recruitment site.
+
+```powershell
+$env:PI_QUICK_CLI="$env:APPDATA\npm\node_modules\@earendil-works\pi-coding-agent\dist\bundle\cli.js"
+$env:LIVE_MACHINE='local'; $env:LIVE_LIST_NATIVE='1'; $env:LIVE_LIST_RPC='1'; $env:LIVE_LIST_FULL='1'
+$env:PI_COMPUTER_USE_FAST='1'; $env:PI_COMPUTER_USE_LIST='1'
+npm.cmd run test:live -- test/live/visual-list.live.ts test/live/scroll-motion.live.ts --maxWorkers=1 --reporter=verbose --bail=1
+```
+
 #### Verified workflows (Windows fast trial)
 
 Off by default. Set `PI_COMPUTER_USE_FAST=1` and `PI_COMPUTER_USE_WORKFLOW=1` in the launching process **only for a trusted, non-sensitive task**. This adds a `workflow` option to `computer_flow`, not another input tool or a shortcut around Pi approval. Use Safe mode, an active computer session, and a claimed, session-opened local Windows app or disposable HTTP(S) document with takeover checks enabled. No existing personal, persistent, attached or remote windows. A workflow is a reuse of verified structural steps, not a recording of arbitrary human or agent activity. It neither starts on its own nor grants permission for a future action.

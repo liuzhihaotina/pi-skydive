@@ -125,12 +125,14 @@ export class ScanReader {
   passes=0;
   ocr_ms=0;
   constructor(private readonly read:ReadInk,private readonly language:OcrLanguage,readonly signal:AbortSignal) {}
-  async areas(f:PixelFrame,boxes:PixelBox[],options:{alternate?:boolean;labels?:number;prose?:18|22}={}) {
+  async areas(f:PixelFrame,boxes:PixelBox[],options:{alternate?:boolean;labels?:number;prose?:18|22;listCheck?:"small"|"mid";listThreshold?:140|180}={}) {
     const {alternate=false,labels=0,prose}=options;
     this.signal.throwIfAborted();
     checkBoxes(boxes,f.width,f.height);
     const measurement=boxes.map(b=>measure(f,b));
-    const target=this.language==="zh-Hans-CN"?(alternate?48:labels?28:36):(alternate?34:28);
+    const chinese=this.language==="zh-Hans-CN";
+    const target=options.listCheck==="small"?(chinese?30:22):options.listCheck==="mid"?(chinese?40:26):
+      chinese?(alternate?48:labels?28:36):(alternate?34:28);
     const result:string[][]=[];
     // A single wide or tall region must not silently lower the resolution of all the others.
     for(let from=0;from<boxes.length;) {
@@ -150,7 +152,9 @@ export class ScanReader {
       if(labels && this.language==="zh-Hans-CN")for(const r of layout)r.x=Math.floor((width-r.width)/2);
       const inputs=await Promise.all(layout.map(async(r,i)=>{
         const b=boxes[from+i],data=patch(f,b);
-        const input=await sharp(data,{raw:{width:b.width,height:b.height,channels:4}}).resize(r.width,r.height,{fit:"fill"}).greyscale().png().toBuffer();
+        const crop=sharp(data,{raw:{width:b.width,height:b.height,channels:4}}).resize(r.width,r.height,{fit:"fill"}).greyscale();
+        if(options.listThreshold)crop.threshold(options.listThreshold);
+        const input=await crop.png().toBuffer();
         return {input,left:r.x,top:r.y};
       }));
       const png=await sharp({create:{width,height,channels:3,background:"white"}}).composite(inputs).greyscale().png().toBuffer();

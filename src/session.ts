@@ -22,6 +22,7 @@ import { observationSource, sourceIdentity, type ObservationSource, type SourceI
 import { actionCapability, backgroundDisposition, type ActionCapability } from "./action-capability.ts";
 import { browserAttempt, nativeAttempt, type ActionAttempt } from "./action-attempt.ts";
 import type { FlowReply, FlowTick } from "./window-flow.ts";
+import type {ListPort,ListSample,ListAttempt} from "./visual-list.ts";
 import type { NativeFlow } from "./native-flow.ts";
 import { WindowsPopups, type PopupRequest, type PopupReceipt } from "./windows-popup.ts";
 import type { DraftRequest, DraftReceipt } from "./verified-draft.ts";
@@ -2025,6 +2026,76 @@ export class ComputerSession {
     const leaf=await this.controlProbe.leaf(entry.target,signal);
     if(!live()||!await this.driver.leafWindowReady(entry.target,entry.identity)||!live())throw Error("Changed while checking surface");
     return leaf;
+  }
+
+  /** Policy classification only. An existing window additionally needs a
+   * user-bound list lease for any movement; it cannot be a connected browser. */
+  listTarget(ref:string):"native"|"page"|"existing"|undefined {
+    const e=this.entries.get(ref);
+    if(!e || !this.guardsDesktop || this.platform!=="windows" || !this.driver.windowClaims || !this.claims.has(e.target.window_id) ||
+       this.driver.sourceDomain || this.scope.launchedOnly || this.driver.inputStopped || !this.inputAllowed(e))return;
+    if(e.web)return e.owned && e.disposable && this.canReadPageFrame(ref)?"page":undefined;
+    if(this.canFlowNative(ref,true))return "native";
+    if(!e.owned && this.desktopWide() && this.canReadReceipt(ref))return "existing";
+  }
+
+  /** A private chain of single-use captures. It can only move down at the
+   * predeclared point. No UI walk, fallback, semantic action or input replay. */
+  listPort(ref:string,origin:string,layout:ReturnType<typeof captureLayout>|undefined,signal:AbortSignal,
+      scope:()=>boolean,permit:{x:number;y:number;detents:number;count:number}):ListPort {
+    const e=this.entries.get(ref),kind=this.listTarget(ref),mode=this.getMode(),cycle=this.inputCycle;
+    if(!e || !kind || (!!layout)!==(kind!=="page") || (!e.web && (e.observation?.id!==origin || e.observation.pixelsOnly)))
+      throw Error("No current list source");
+    const live=()=>scope() && this.entries.get(ref)===e && mode===this.getMode() && this.inputCycle===cycle && this.listTarget(ref)===kind;
+    const allowed=()=>!signal.aborted && live();
+    const ready=async()=>allowed() && await this.current(ref)===e && (kind==="page" || !!await this.driver.flowWindowReady?.(e.target,e.identity)) &&
+      await this.undisturbed(e,cycle) && allowed();
+    let last:ListSample|undefined,prior=origin,remaining=permit.count,canSettle=false;
+    const captures=new Set<string>();
+    if(e.observation?.captureId)captures.add(e.observation.captureId);
+    return {live,
+      sample:after=>this.queue<ListSample>(async()=>{
+        if((after && !canSettle) || !await ready())throw Error("source-changed");
+        const started=performance.now();let png:Buffer,id:string;
+        if(e.web){
+          e.observation=undefined;e.dom=undefined;e.detail=undefined;e.windowState=undefined;
+          const shot=await e.web.request<{frame?:PageFrame;png?:string}>("visualFrame",{origin,frameId:prior,list:after?"settle":"sample"},signal,3500);
+          if(!shot.frame || !shot.png || shot.frame.id===origin || shot.frame.id===prior || shot.png.length>22500000)throw Error("source-changed");
+          id=shot.frame.id;png=await pageFramePng(Buffer.from(shot.png,"base64"),shot.frame);
+        }else{
+          if(!layout || (prior===origin && e.observation?.id!==origin))throw Error("source-changed");
+          const v=await this.capture(e,undefined,undefined,{granularity:"image",...layout.cap,guides:{grid:false,action:false}},true);
+          const f=e.frame,d=v.details,state=d.state;
+          if(!f || d.status!=="observed" || d.granularity!=="image" || d.captured?.ui || d.popup_hint || !state ||
+             !state.capture_id || typeof state.capture_id!=="string" || captures.has(state.capture_id) || f.observation_id!==d.observation_id ||
+             !isDeepStrictEqual(layout,captureLayout(state,e.target,f.size)))throw Error("source-changed");
+          captures.add(state.capture_id);id=f.observation_id;png=f.png;
+        }
+        if(!await ready())throw Error("source-changed");
+        prior=id;canSettle=after;last={id,png,started};return last;
+      }),
+      wheel:(proof,point,detents)=>this.queue<ListAttempt>(async()=>{
+        const fresh=()=>allowed() && performance.now()-proof.started<250;
+        if(!last || proof!==last || canSettle || prior!==proof.id || remaining<=0 || point.x!==permit.x || point.y!==permit.y ||
+           detents!==permit.detents || !Number.isInteger(detents) || detents<1 || detents>5 || !fresh() || !await ready() || !fresh())return "refused";
+        last=undefined;remaining--;
+        if(e.web){
+          await this.activity(e,{kind:"action"},signal,undefined,undefined,"scroll");
+          if(!fresh() || !await this.undisturbed(e,cycle) || !fresh())return "refused";
+          const reply=await e.web.request<FlowReply>("visualFrame",{origin,frameId:prior,list:"wheel",point,detents},signal,3500);
+          if(reply.state==="stop")return "refused";
+          if(reply.state!=="sent" || !await ready())return "unknown";
+        }else{
+          if(e.observation?.id!==proof.id || !e.observation.captureId || e.observation.pixelsOnly || e.observation.ui)return "refused";
+          const result=await this.actionWork({window_ref:ref,observation_id:proof.id,action:"scroll",unit:"wheel_detents",
+            x:point.x,y:point.y,delta_y:detents,delivery_mode:"background"},signal,fresh)();
+          const a=result.details.action_attempts;
+          if(result.details.status==="refused" && !a?.some(v=>v.outcome!=="refused"))return "refused";
+          if(result.details.status!=="delivered" || a?.length!==1 || a[0].operation!=="scroll_at" || a[0].outcome!=="delivered" ||
+            a[0].observed_delivery!=="background" || a[0].observed_route!=="native_input" || !await ready())return "unknown";
+        }
+        canSettle=true;return "delivered";
+      })};
   }
 
   /** A separate Playwright query confirms uniqueness and the exact observed ref. It never sends input. */
