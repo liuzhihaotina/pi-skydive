@@ -2043,6 +2043,21 @@ export class ComputerSession {
     });
   }
 
+  /** Revalidate a disposable page before starting any saved structured sequence. */
+  workflowPage(ref:string,observation:string,surface:import("./workflow.ts").WorkflowSurface,signal:AbortSignal){
+    const cycle=this.inputCycle;
+    return this.queue<string>(async()=>{
+      const e=this.entries.get(ref),revision=e?.dom?.page.flowRevision;
+      const live=()=>!signal.aborted && cycle===this.inputCycle && this.getMode()==="safe" && !!e?.disposable &&
+        e.dom?.id===observation && this.quickTargets().some(t=>t.kind==="page" && t.ref===ref);
+      if(!e?.web || !revision || !live() || await this.current(ref)!==e || !await this.undisturbed(e,cycle) || !live())throw Error("Stale workflow target");
+      const proof=await e.web.request<string>("workflowProbe",{revision,surface},signal,2400);
+      if(typeof proof!=="string" || !/^[0-9a-f]{64}$/.test(proof) || !live() || !await this.undisturbed(e,cycle) || !live())
+        throw Error("Workflow layout or activity changed");
+      return proof;
+    });
+  }
+
   /** An existing user window can supply read-only evidence under desktop-wide permission, not draft writes. */
   canReadReceipt(ref: string): boolean {
     const e = this.entries.get(ref);

@@ -2,6 +2,7 @@ import type { JsonValue } from "@earendil-works/pi-ai";
 import { Type, type Static } from "typebox";
 import { StringEnum } from "./string-enum.ts";
 import { flowParameters } from "./window-flow.ts";
+import { workflowParameters } from "./workflow.ts";
 import { draftParameters } from "./verified-draft.ts";
 import { outputParameters } from "./output-watch.ts";
 import { visionParameters } from "./visual-shape.ts";
@@ -845,10 +846,23 @@ export function registerComputerTools(pi: ExtensionAPI, resources: ComputerResou
   });
   if (resources.fast) pi.registerTool({
     ...common, name: "computer_flow", label: "Window flow", annotations: inputAnnotations,
-    description: "Run a verified plan on a local session-opened Windows window or disposable page. Choose steps for controls, visual for guarded pixels (search_px to relocate, shape with within for a computer_vision candidate), or observe for a read-only event monitor. Use run or start then wait by id. Low-risk actions only. Stop on incomplete results; never replay a prefix.",
-    parameters: flowParameters,
+    description: "Run a verified plan on a local session-opened Windows window or disposable page. Choose steps for controls, visual for guarded pixels (search_px to relocate, shape with within for a computer_vision candidate), or observe for a read-only event monitor. Use run or start then wait by id. Low-risk actions only. Stop on incomplete results; never replay a prefix."+
+      (resources.workflows?" Safe-only workflow: run with workflow.action learn or once and a verified status chain. Match by window without input. Reuse with the latest id, same window and fresh search value; no implicit permission. Forget by id and window.":""),
+    parameters: resources.workflows?workflowParameters:flowParameters,
     async execute(_id, params, signal, _update, ctx) {
       try {
+        const workflow="workflow" in params?(params.workflow as {action?:string}|undefined)?.action:undefined;
+        if(workflow==="match"){
+          const note=await resources.matchWorkflow(params,ctx.cwd,signal);
+          const text=`Matched workflow ${note.id}, field: ${note.field??"none"}, buttons: ${note.buttons.join(" → ")}, `+
+            `status: ${note.states.join(" → ")}. Nothing sent. Get authorization before use.`;
+          return {content:[{type:"text" as const,text}],details:{workflow:note},structuredContent:{outcome:"matched",effect:"not-applied",workflow:note,text} as JsonValue};
+        }
+        if(workflow==="forget"){
+          resources.forgetWorkflow(params,ctx.cwd);
+          const text="Workflow forgotten; no input sent.";
+          return {content:[{type:"text" as const,text}],details:{},structuredContent:{outcome:"forgotten",effect:"not-applied",text} as JsonValue};
+        }
         const r = await resources.flow(params, ctx.cwd, signal);
         const running = r.outcome === "running", verified = r.outcome === "verified";
         const observing = r.backend === "monitor" || r.backend === "page-monitor";
@@ -863,6 +877,7 @@ export function registerComputerTools(pi: ExtensionAPI, resources: ComputerResou
           (observing ? `Read-only; no input. ${log?.first_frame_ms !== undefined ? `First frame at ${log.first_frame_ms} ms. ` : "No confirmed frame. "}`
             : prefix ? `Dispatch: ${prefix}. ` : "") +
           (log ? `Key frames ${log.keyframes}/${log.frames}, latest=${log.latest}, evicted=${log.dropped}. ${summary ?? ""} ` : "") +
+          (r.workflow?`Workflow ${r.workflow.state}: ${r.workflow.id??"no next id"}. ${r.workflow.buttons.join(" → ")}; uses ${r.workflow.uses}. No input authority. `:"")+
           (running ? `Phase: ${r.phase}. Use computer_flow wait or cancel with this id.` : verified ? "The requested conditions held. Read again before new input."
             : `${r.reason ?? "Stopped."} Read the window before deciding. Never replay the prefix.`);
         return { content: [{ type: "text" as const, text }], details: r,

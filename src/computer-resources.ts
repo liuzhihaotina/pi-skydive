@@ -14,7 +14,8 @@ import { ShortAddresses, SHORT_REFERENCE } from "./short-addresses.ts";
 import { parseComputerViews } from "./computer-views.ts";
 import { WindowFlows, flowRequest, type FlowReceipt } from "./window-flow.ts";
 import { popupRequest, type PopupReceipt } from "./windows-popup.ts";
-import { NativeFlow } from "./native-flow.ts";
+import { NativeFlow, nativeWorkflowProof } from "./native-flow.ts";
+import { WorkflowMemory,workflowRequest,instantiate,surface,fingerprint,verifiedRun,type Blueprint,type WorkflowMatch } from "./workflow.ts";
 import { draftRequest, type DraftReceipt } from "./verified-draft.ts";
 import { nativeWriter } from "./auto-draft.ts";
 import { OutputWatches, outputRequest, type OutputReceipt } from "./output-watch.ts";
@@ -410,6 +411,11 @@ export class ComputerResources {
   private readonly sandboxWork = new Map<string, { summary: string; startedAt: number }>();
 
   private readonly flows = new WindowFlows();
+  workflows?:WorkflowMemory;
+  enableWorkflows(){
+    if(!this.fast || this.workflows)throw Error("Workflows unavailable");
+    this.workflows=new WorkflowMemory();
+  }
   private sensing?:Sensing;
   stream?:PlanningStream;
   private readonly streamImages=new WeakSet<AbortController>();
@@ -437,7 +443,8 @@ export class ComputerResources {
   private inputCycle = 0;
   /** Stop, mode changes and aborts spend old input authority. A guarded desktop
    * also retires observations when the agent settles, before resetting its pulse. */
-  revokeInput() {
+  revokeInput(keepBlueprints=false) {
+    if(!keepBlueprints || this.local?.desktopStopped)this.workflows?.clear();
     this.inputCycle++;
     for (const ref of this.local?.revokeInput() ?? []) {
       this.retireWindow(ref);
@@ -447,7 +454,7 @@ export class ComputerResources {
     return this.cancelFlows();
   }
   finishTurn(aborted:boolean) {
-    return aborted || this.local?.guardsDesktop ? this.revokeInput() : this.cancelFlows();
+    return aborted || this.local?.guardsDesktop ? this.revokeInput(!aborted) : this.cancelFlows();
   }
   private checkCycle(cycle:number) {
     if(cycle!==this.inputCycle)throw new ComputerRequestError("Input was interrupted. Stop; obtain a fresh observation after the human resumes.");
@@ -722,7 +729,7 @@ export class ComputerResources {
    * result lists each released part and how its cleanup ended.
    */
   private async closeMachine(name: string): Promise<ComputerResult> {
-    if (name === LOCAL_MACHINE) { this.visualFrames.clear(); this.needsRead.clear(); await this.cancelFlows(true); }
+    if (name === LOCAL_MACHINE) { this.workflows?.clear(); this.visualFrames.clear(); this.needsRead.clear(); await this.cancelFlows(true); }
     await this.openHost(name)?.desktopActivity?.end("interrupted");
     const sandboxes = [...this.sandboxes.values()].filter(sandbox => (sandbox.machine ?? LOCAL_MACHINE) === name);
     const parts = await Promise.all(sandboxes.map(sandbox => this.closeSandbox(sandbox).then(result => [computerSource("sandbox", sandbox.ref), result] as const,
@@ -1235,6 +1242,7 @@ export class ComputerResources {
   }
   private async deleteAt(address: ComputerAddress, cwd: string, force: boolean, signal?: AbortSignal): Promise<ComputerResult> {
     if (address.kind === "window") {
+      this.workflows?.clear(address.ref);
       if(this.sensing?.ref===address.ref)await this.releaseSense(this.sensing,true);
       const session = await this.sessionFor(cwd, { window_ref: address.ref }, signal);
       this.retireWindow(address.ref);
@@ -1260,6 +1268,7 @@ export class ComputerResources {
   /** Take a window for this agent, or release it, so other agents' input into it is refused or allowed again. The receipt names its machine. */
   async claim(address: ComputerAddress, cwd: string, take: boolean, signal?: AbortSignal): Promise<ComputerResult> {
     if (address.kind !== "window") throw new ComputerRequestError("computer_window needs a window address from Search, Read or a name.");
+    if(!take)this.workflows?.clear(address.ref);
     if(!take && this.sensing?.ref===address.ref)await this.releaseSense(this.sensing,true);
     const place = this.place(address);
     const session = await this.sessionFor(cwd, { window_ref: address.ref }, signal);
@@ -1872,11 +1881,101 @@ export class ComputerResources {
     }
   }
 
+  /** A recipe is data, never authority. Spend the old generation synchronously,
+   * before reading the live window. No fallback on mismatch, expiry or partial input. */
+  private async workflow(raw:unknown,cwd:string,signal?:AbortSignal,matchOnly=false):Promise<FlowReceipt|WorkflowMatch>{
+    const memory=this.workflows,s=this.local,cycle=this.inputCycle,epoch=this.flowEpoch;
+    if(!memory || !s || !this.fast || this.getMode()!=="safe" || signal?.aborted)throw new ComputerRequestError("Workflows require the local Safe trial.");
+    const p=workflowRequest(raw);
+    if(p.action==="forget" || (p.action==="match")!==matchOnly)throw new ComputerRequestError("Use the workflow management path.");
+    const address=this.address("observation" in p?p.observation:p.window);
+    const ref=address.kind==="observation" && !address.hint && "observation" in p?this.snapshot(address.ref).target.window_ref:
+      address.kind==="window" && (p.action==="reuse" || p.action==="match")?address.ref:undefined;
+    if(!ref || this.remoteWindow(ref) || !s.desktopActivity?.active)throw new ComputerRequestError("Begin activity on the local workflow window first.");
+    const browser=s.isBrowserWindow(ref),backend=browser?"browser":"native";
+    const scope=fingerprint([cwd,backend,ref]);
+    const allowed=()=>this.local===s && cycle===this.inputCycle && epoch===this.flowEpoch && !signal?.aborted &&
+      this.getMode()==="safe" && s.desktopActivity?.active && s.quickTargets().some(t=>t.ref===ref && t.kind===(browser?"page":"window")) &&
+      (browser || s.canFlowNative(ref));
+    if(!allowed() || this.routes.has(ref) || this.routes.has("*quick*") || this.flows.busy(ref) || this.drafts.has(ref) || this.recognizing)
+      throw new ComputerRequestError("Unowned, interrupted or busy workflow target.");
+    const match=p.action==="match"?memory.find(ref,scope):undefined;
+    const prior=p.action==="reuse"?memory.take(p.id,ref,scope):match?.entry;
+    const template="template" in p?p.template:prior!.template,query="template" in p?p.query:"value" in p?p.value:undefined;
+    const steps=match?undefined:instantiate(template,query);
+    if(!browser && template.field)throw new ComputerRequestError("Only browser workflows support a search parameter.");
+    if(p.action==="learn")memory.clear(ref);
+    const job=new AbortController(),started=performance.now();this.routes.set(ref,job);
+    const limit=Math.min(10000,prior?Math.max(1,Math.floor(prior.until-started)):10000);
+    const cancel=AbortSignal.any([job.signal,AbortSignal.timeout(limit),...(signal?[signal]:[])]);
+    const live=()=>allowed() && !cancel.aborted && this.routes.get(ref)===job && performance.now()-started<limit;
+    try {
+      return await this.routeOwner.run(job,async()=>{
+        const target=this.address(computerSource("window",ref));
+        let id:string;
+        if(p.action==="reuse" || p.action==="match"){
+          // A UI-only projection cannot clear the retired-image fence. Take
+          // one full native grounding read, then use UIA only for the flow.
+          const read=await this.read(target,cwd,[browser?"dom":"full"],cancel);
+          if(!live() || read?.details.status!=="observed" || !read.details.observation_id)throw new ComputerRequestError("Cannot refresh the workflow window.");
+          id=read.details.observation_id;
+        }else if(address.kind==="observation")id=address.ref;
+        else throw new ComputerRequestError("No workflow observation.");
+        this.checkFresh(ref);
+        const view=this.snapshot(id);
+        if(!live() || view.target.window_ref!==ref || view.result.details.popup_hint)throw new ComputerRequestError("Invalid workflow source.");
+        const controls=surface(template);
+        const proof=browser?await s.workflowPage(ref,id,controls,cancel):nativeWorkflowProof(view.result,s.windowTarget(ref)!,controls,template.initial);
+        if(!live() || !proof || (prior && prior.proof!==proof))throw new ComputerRequestError("Workflow state, controls or document changed. No input sent.");
+        if(match && memory.find(ref,scope).id===match.id)return {state:"matched" as const,id:match.id,uses:match.entry.uses,
+          buttons:template.buttons.slice(),parameterized:!!template.field,field:template.field,states:[template.initial,...template.results]};
+        if(!steps)throw new ComputerRequestError("Workflow expired during matching.");
+        const budget=Math.floor(limit-(performance.now()-started));
+        if(budget<500)throw new ComputerRequestError("Insufficient workflow budget.");
+        const result=await this.boundFlow({action:"run",observation:computerSource("observation",id),steps,stable:2,timeout_ms:budget},cwd,cancel,
+          undefined,false,{template,proof,query});
+        result.elapsed_ms=Math.ceil(performance.now()-started);
+        if(!live() || !verifiedRun(result,steps.length,backend)){
+          if(result.outcome==="verified")return {...result,outcome:"unknown" as const,reason:"Workflow interrupted. Do not replay."};
+          return result;
+        }
+        result.workflow=memory.complete(p.action==="reuse"?"reuse":p.action==="once"?"once":"learn",{ref,scope,proof,template},prior);
+        return result;
+      });
+    }catch(error){
+      if(match)memory.clear(ref);
+      throw error;
+    }finally{
+      this.retireWindow(ref);this.needsRead.add(ref);
+      if(this.routes.get(ref)===job)this.routes.delete(ref);
+    }
+  }
+
+  async matchWorkflow(raw:unknown,cwd:string,signal?:AbortSignal){
+    const note=await this.workflow(raw,cwd,signal,true);
+    if(!("state" in note))throw new ComputerRequestError("No matching workflow");
+    return note;
+  }
+
+  forgetWorkflow(raw:unknown,cwd:string){
+    const p=workflowRequest(raw),memory=this.workflows;
+    if(!memory || p.action!=="forget" || !this.local)throw new ComputerRequestError("Unknown workflow");
+    const a=this.address(p.window);
+    if(a.kind!=="window" || this.routes.has(a.ref))throw new ComputerRequestError("Unknown or busy window");
+    memory.take(p.id,a.ref,fingerprint([cwd,this.local.isBrowserWindow(a.ref)?"browser":"native",a.ref]));
+  }
+
   /** Only a current local observation authorizes its own kind of flow. No backend fallback. */
-  flow(raw: unknown, cwd: string, signal?: AbortSignal): Promise<FlowReceipt> {
+  async flow(raw: unknown, cwd: string, signal?: AbortSignal): Promise<FlowReceipt> {
+    if(raw && typeof raw==="object" && "workflow" in raw){
+      const r=await this.workflow(raw,cwd,signal);
+      if("state" in r)throw new ComputerRequestError("Read-only match is not a flow.");
+      return r;
+    }
     return this.boundFlow(raw,cwd,signal);
   }
-  private async boundFlow(raw: unknown, cwd: string, signal?: AbortSignal, guardRef?:string, routed=false): Promise<FlowReceipt> {
+  private async boundFlow(raw: unknown, cwd: string, signal?: AbortSignal, guardRef?:string, routed=false,
+    workflow?:{template:Blueprint;proof:string;query?:string}): Promise<FlowReceipt> {
     if (!this.fast) throw new ComputerRequestError("Window flows need the fast trial.");
     const request = flowRequest(raw);
     if ("id" in request) return this.flows.control(request.id, request.action, signal, request.after);
@@ -1954,9 +2053,22 @@ export class ComputerResources {
         step.routed=true;
         if(browser){step.routeRef=guardRef;step.readyHint=true;}
       }
+      if(workflow){
+        const {template:t,query,proof}=workflow;
+        if(!this.workflows || mode!=="safe" || signal?.aborted || !session.guardsDesktop || request.plan.steps.length!==t.buttons.length+Number(!!t.field))
+          throw new ComputerRequestError("Workflow binding expired.");
+        for(const [index,step] of request.plan.steps.entries()){
+          const before=step.before.at(-1)?.value;
+          if(!before)throw new ComputerRequestError("Missing workflow precondition.");
+          step.workflow={...surface(t),proof,index,before,query};
+        }
+      }
       const ui = browser ? undefined : new NativeFlow(snapshot.result, session.windowTarget(window)!, request.plan);
       id = this.flows.start(window, revision, request.plan, (tick, stop) => {
         if (mode !== this.getMode()) return Promise.resolve({ state: "stop", reason: "Computer mode changed." });
+        if(workflow && (stop.aborted || this.local!==session || epoch!==this.flowEpoch || !session.desktopActivity?.active ||
+          !session.quickTargets().some(t=>t.ref===window && t.kind===(browser?"page":"window"))))
+          return Promise.resolve({state:"stop",reason:"Workflow authorization ended."});
         return ui ? session.nativeFlowTick(window, consume(), mode, stop, { ui, tick }) : session.flowTick(window, consume(), tick, stop);
       }, signal, browser ? "browser" : "native");
     }

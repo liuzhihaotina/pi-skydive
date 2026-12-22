@@ -25,7 +25,7 @@ pipe.onmessage=e=>{
   if(e.data==='overlay'){const a=document.createElement('a');a.style.cssText='position:absolute;inset:0;opacity:0';a.href='#wrong';a.onclick=()=>log('bad');document.body.append(a);log('overlay')}
 };
 let count=0;
-c.onmousemove=e=>log('move');c.onmousedown=e=>log('down');
+c.onmousemove=e=>log('move'+(Math.abs(e.clientX-w*.445)<=3&&Math.abs(e.clientY-h*.415)<=3?'Target':'Other')+(e.movementX||e.movementY?'Delta':'Still'));c.onmousedown=e=>log('down');
 c.onclick=e=>{const ok=e.isTrusted && ++count===1 && e.clientX>w*.34 && e.clientX<w*.55 && e.clientY>h*.34 && e.clientY<h*.49;
 log(ok?'hit':'bad');if(ok)draw(true)};
 </script>`;
@@ -43,7 +43,9 @@ if(!negativeOnly){
 for(const kind of full || negativeOnly?["stale","wrong","deny","overlay","nonliteral","duplicate","stale-scan","during-approval","deny-scan"]:["stale","deny"])
   cases.push({mode:"overlap",kind,tail:kind.startsWith("stale")?1400:750,warm:false});
 const only=process.env.LIVE_STREAM_GROUP;
-if(only) {
+if(only==='probe'){
+  cases.splice(0,cases.length,...Array.from({length:3},()=>({kind:'probe',mode:'serial' as const,tail:750,warm:true})));
+}else if(only) {
   const selected=cases.filter(c=>only===(c.warm?"warm":c.tail===0?"zero":c.kind));
   if(!selected.length)throw Error("No selected stream trials");
   cases.splice(0,cases.length,...selected);
@@ -105,7 +107,8 @@ test.skipIf(!enabled)("stream only cached OCR before Pi approval, then revalidat
       const scan=kind.endsWith('scan');
       const params=scan?{observation:space,language:'en-US',regions:[{x:x(.345),y:y(.35),width:x(.20),height:y(.13)}],preflight:{id}}:
         {window,space,x:x(.445),y:y(.415),preflight:{id,label:kind==='wrong'?'Help':'Search',within}};
-      const code=(kind==='nonliteral'?'const value=1; ':'')+`return await tools.${scan?'computer_scan':'computer_click'}(${JSON.stringify(params)});`;
+      const code=kind==='probe'?`return await tools.computer_sense({action:'status',id:'${id}'});`:
+        (kind==='nonliteral'?'const value=1; ':'')+`return await tools.${scan?'computer_scan':'computer_click'}(${JSON.stringify(params)});`;
       const raw=JSON.stringify({code});first=performance.now();part(raw.slice(0,-4));await sleep(100);
       complete=performance.now();part(raw.slice(-4),false);
       if(kind==='duplicate')part(raw.slice(-4),false);
@@ -145,23 +148,42 @@ test.skipIf(!enabled)("stream only cached OCR before Pi approval, then revalidat
       const gone=ends.some(e=>e.toolName==='computer_delete' && e.result?.details?.metadata?.semanticAction?.status==='closed');
       if(gone)pending=undefined;
       const journal=journals.get(i)!,hits=journal.filter(e=>e.name==='hit');
-      const tagged=journal.map(e=>e.name),status=info?.status??info?.outcome??'blocked';
+      // A newly opened page can receive a stationary mousemove under an idle
+      // desktop pointer. Separate only off-target, zero-delta events predating
+      // even the FIRST tool fragment. Keep them in the timeline for audit.
+      const background=journal.filter(e=>e.name==='moveOtherStill' && e.time<first);
+      const relevant=journal.filter(e=>!background.includes(e));
+      const tagged=relevant.map(e=>e.name.startsWith('move')?'move':e.name),status=kind==='probe'?'passive':info?.status??info?.outcome??'blocked';
       const scanRead=actions[0]?.result?.content?.some(block=>block.text?.includes('"text":"Search"'));
       const timing=info?.preflight;
       const sensor=ends.filter(e=>e.toolName==='computer_read').at(-1)?.result?.details?.computer?.sense;
-      const setup=ends.filter(e=>e.toolCallId.startsWith('q'+i+'r1/') && e.isError).map(e=>({tool:e.toolName,
-        stop:e.result?.content?.some(t=>t.text?.includes('human_stop:'))??false}));
+      // Distinguish a missing initial read from a failed warmup, an interrupted
+      // monitor and a driver stop without logging any text, URL or raw arguments.
+      const setup=ends.filter(e=>e.toolCallId.startsWith('q'+i+'r1/')).map(e=>{
+        const d=e.result?.details,info=d?.computer??d?.metadata?.semanticAction??d;
+        return {tool:e.toolName,status:info?.status??info?.outcome??(e.isError?'error':'no-receipt'),
+          error:!!e.isError,frame:!!info?.page_frame,monitor:info?.sense?.state,stale:info?.sense?.stale,
+          stop:e.result?.content?.some(t=>t.text?.includes('human_stop:'))??false};
+      });
       const report={channel,i,...trial,n,images,setup,initial:sensor?{state:sensor.state,stale:sensor.stale,ms:sensor.first_ms}:null,
         actions:actions.length,attempts:info?.action_attempts?.length??0,status,scanRead,gotScan,approvalCalls,approved:!!approved,
         timing,frames:info?.sense?.frames??info?.frames,check:info?.sense?.check_ms??info?.check_ms,
         dispatchAge:/comparison expired before dispatch \((\d+) ms\)/.exec(info?.receipt??'')?.[1],
-        gone,tagged,totalMs,fragmentMs:Math.round(complete-first),waitMs:Math.round(released-complete),
+        gone,tagged,setupMoves:background.length,timeline:journal.map(e=>[e.name,Math.round(e.time-first)]),totalMs,fragmentMs:Math.round(complete-first),waitMs:Math.round(released-complete),
         toResultMs:Math.round(receipt-complete),remainingMs:Math.round(receipt-released),toHitMs:hits.length?Math.round(hits[0].time-complete):undefined};
       console.log('STREAM-RPC',JSON.stringify(report));
       if(process.env.LIVE_STREAM_DIAG==='1')console.log('TRACE',JSON.stringify(ends.map(e=>[e.toolName,e.toolCallId,e.isError])));
-      expect(ends.some(e=>e.result?.content?.some(t=>t.text?.includes('human_stop:'))),'Stop signalled by the driver').toBe(false);
+      const stopped=ends.some(e=>e.result?.content?.some(t=>t.text?.includes('human_stop:')));
+      if(stopped)pending=undefined; // only session shutdown, never another prompt after a human stop
+      expect(stopped,'Stop signalled by the driver').toBe(false);
       expect(gone).toBe(true);expect(n).toBe(4);expect(images).toBe(0);expect(first).toBeGreaterThan(0);
-      expect(tagged).not.toContain('bad');expect(journal.filter(e=>['move','down','hit'].includes(e.name)).every(e=>approved && e.time>=approved && e.time>=released)).toBe(true);
+      expect(tagged).not.toContain('bad');
+      if(kind==='probe'){
+        expect(approvalCalls).toBe(0);expect(actions).toHaveLength(0);
+        expect(ends.filter(e=>e.toolName==='computer_sense' && !e.isError)).toHaveLength(1);
+        expect(tagged.every(t=>t==='move')).toBe(true);continue;
+      }
+      expect(relevant.filter(e=>e.name.startsWith('move')||['down','hit'].includes(e.name)).every(e=>approved && e.time>=approved && e.time>=released)).toBe(true);
       if(kind==='scan'||kind==='click'){
         // Preserve clean misses as failing tests without dropping independent later
         // cases. A partial action, transport loss or unexpected event stops the run.
@@ -174,9 +196,10 @@ test.skipIf(!enabled)("stream only cached OCR before Pi approval, then revalidat
         if(mode==='serial')expect(timing.overlap_ms).toBe(0);
         expect(approvalCalls).toBe(1);
         if(kind==='scan'){expect(status).toBe('observed');expect(scanRead).toBe(true);expect(gotScan).toBe(true);expect(tagged).toEqual([]);}
-        else {expect(status).toBe('delivered');expect(tagged.filter(t=>t==='down')).toHaveLength(1);expect(hits).toHaveLength(1);}
+        else {expect(status).toBe('delivered');expect(relevant.filter(e=>e.name.startsWith('moveTarget'))).toHaveLength(1);
+          expect(tagged.filter(t=>t==='down')).toHaveLength(1);expect(hits).toHaveLength(1);}
       }else{
-        expect(['refused','blocked']).toContain(status);expect(journal.some(e=>['move','down','hit'].includes(e.name))).toBe(false);
+        expect(['refused','blocked']).toContain(status);expect(tagged.some(t=>['move','down','hit'].includes(t))).toBe(false);
         if(kind.startsWith('stale')||kind==='during-approval')expect(tagged).toEqual(['change','return']);
         if(kind.endsWith('scan'))expect(gotScan).toBe(false);
         if(kind.startsWith('deny')||kind==='during-approval')expect(approvalCalls).toBe(1);

@@ -331,6 +331,44 @@ if (done.outcome !== "verified") throw Error("Inspect without retrying");
 
 Never set `active` on browser pages. The ordinary Windows foreground, ownership and human-stop restrictions apply. A ticket expires in 30 s and is bound to the source, mode, scope and point. The whole scoped area must remain byte-identical on successive samples **and** the final fresh frame. Do not use with moving labels, blinking carets in the region or animations. Any change or ambiguity requires a new read and decision, never a coordinate fallback. Verification only confirms the requested pixels, not that the application's data changed.
 
+#### Verified workflows (Windows fast trial)
+
+Off by default. Set `PI_COMPUTER_USE_FAST=1` and `PI_COMPUTER_USE_WORKFLOW=1` in the launching process **only for a trusted, non-sensitive task**. This adds a `workflow` option to `computer_flow`, not another input tool or a shortcut around Pi approval. Use Safe mode, an active computer session, and a claimed, session-opened local Windows app or disposable HTTP(S) document with takeover checks enabled. No existing personal, persistent, attached or remote windows. A workflow is a reuse of verified structural steps, not a recording of arbitrary human or agent activity. It neither starts on its own nor grants permission for a future action.
+
+**Learn** a sequence on a current `dom` or native `full` observation. `once` is the same execution without storing a template. Both take `action:"run"`, `observation`, `workflow` and `steps`, no other options. Pass 2–4 steps: an optional first plain-text fill in the browser only, then 1–3 distinct button clicks. This example uses a synthetic search page. Substitute the actual observation and approved term; never send the example to an unrelated page.
+
+```json
+{
+  "action":"run", "observation":"computer:local/o2ab", "workflow":{"action":"learn"},
+  "steps":[
+    {"action":"fill","target":{"role":"textbox","name":"Query"},"text":"Atlas"},
+    {"action":"click","target":{"role":"button","name":"Search"},"when":{"target":{"test_id":"Result"},"value":"Idle"},"expect":{"target":{"test_id":"Result"},"value":"Found Atlas"}},
+    {"action":"click","target":{"role":"button","name":"Preview"},"expect":{"target":{"test_id":"Result"},"value":"Selected Atlas"}}
+  ]
+}
+```
+
+Only a fully verified run with exactly one matching delivery per step can issue `workflow.id`. It is **not** the top-level async job ID. Keep the live window open. For another user-authorized task after the app has independently returned to the same initial state, submit only the following, with the actual ID and window. The controller performs a fresh read internally. Never clear an occupied field to force reuse.
+
+```json
+{"action":"run","workflow":{"action":"reuse","window":"computer:local/w1ab","id":"00000000-0000-0000-0000-000000000000","value":"Maple"}}
+```
+
+- `match` in place of `reuse` with **only** `window` performs a new read and matches the cached template without input. It returns the current ID, button names, field if applicable, unparameterized states and use count. `forget` takes only `window` and `id` and removes that template. Neither performs an action in the app. A failed match against a changed surface invalidates the template. A match is not preapproval: reuse repeats the checks.
+- `reuse` spends the ID before asynchronous preparation and issues a different ID only on success. No retry, alternate backend, or resuming a partial prefix. Use the **new** `workflow.id` for another authorized task. A new learning attempt replaces the previous definition for that window. At most 8 windows, one definition per window. An absolute ten-minute lifetime and 12 verified runs including learning; an exhausted receipt has no next ID. Completions do not extend the lifetime. Normal turn settlement retires all input observations but retains the definitions. Human stop, abort, permission change, branch/session change and release invalidate them. No files, model memory, observed text, query history, coordinates, DOM refs or UIA tokens in this cache; only a typed template, opaque window/scope binding and control fingerprint, expiration and counters. Pi itself may retain tool arguments and receipts as usual.
+- Supported `textbox` names: `Query`, `Search`, `Find`, `Filter`, `查询`, `搜索`, `查找`, `筛选`. An empty, enabled `<input type="text" aria-label="…">` outside a form only. Supply a new non-sensitive literal value of up to 80 UTF-16 units each run; letters, numbers, spaces, dots, hyphens and underscores only; start with a letter or number and do not pad. The first button after fill must be Search/Find/Filter or the supported Chinese equivalent. Button-only plans take no value. No Enter, scripts, arbitrary selectors, general editing or sensitive tasks.
+- Button labels: `Search`, `Find`, `Filter`, `Preview`, `View`, `Details`, `Next`, `搜索`, `查找`, `筛选`, `预览`, `查看`, `详情`, `下一步`. The first click has an exact initial `when`; each `expect` is the next precondition and must name the same short status `test_id`. Initial states are `Idle`, `Waiting`, `Ready`, `Empty`, `待机`, `等待`, `就绪`, `空闲`. New states are distinct named results such as `Found`, `Ready`, `Selected`, `Details`, `Filtered`, `已找到`, `已选择`, `已筛选`, `完成` (full list in `src/workflow.ts`). For a parameterized plan the new states require a space followed by the exact term. Visible scalar status only, never substring matching. Never use this for sending, signing in, payments, application submission, approval or account changes.
+- Browser checks include one visible page, the same document, URL, title, tab context and weak node identities, a visible fixed status element, exact named controls including later steps, no covering hit target, form or modal, and a fresh exact element check just before dispatch. Windows uses one full grounding read for reuse, then UI Automation only with fresh Invoke tokens, the same registered window, named button capabilities, AutomationIds and explicit result label. A repositioned control can match on a new run; an old pixel point cannot. UIA signatures are not proof of physical object identity. The 10 s workflow budget covers the internal read and flow, with two consecutive samples per condition. This mechanism cannot detect arbitrary changes to invisible application logic. Verify business effects independently.
+
+Opt-in local reproduction on an idle Windows test desktop, after installing the repository dependencies and bundled driver. The test creates an isolated Safe Pi profile, a loopback provider and one disposable page; the Windows test uses a fixture application and the real driver. Do not run unrelated live tests.
+
+```powershell
+$env:PI_QUICK_CLI="$env:APPDATA\npm\node_modules\@earendil-works\pi-coding-agent\dist\bundle\cli.js"
+$env:LIVE_MACHINE='local'; $env:LIVE_WORKFLOW='1'; $env:LIVE_WORKFLOW_FULL='1'; $env:LIVE_WORKFLOW_NATIVE='1'
+npm.cmd run test:live -- test/live/workflow.live.ts test/live/native-flow.live.ts --maxWorkers=1 --reporter=verbose --bail=1
+# Set $env:LIVE_WORKFLOW_EDGE='1' for a separate Edge run.
+```
+
 #### Planning-time monitor (Windows fast trial)
 
 Use this **optional** guard only when a short-lived change could invalidate a decision. It is not a service watching the whole desktop. One monitor can reserve one local, claimed, session-opened Windows app or a disposable HTTP(S) page with the input-activity check enabled. No pre-existing windows, persistent profiles, attached browsers, remote targets, viewports or displays, even in YOLO. Only observe explicitly authorized, non-sensitive content. A region limits event reporting, not the screen area the driver captures.

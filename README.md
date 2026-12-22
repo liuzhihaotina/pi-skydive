@@ -14,7 +14,7 @@ Pi Skydive is an experimental Windows desktop and browser automation extension f
 
 ## What changed
 
-V1–V18 are development milestones, not upstream npm releases. Reading text or locating a control does not grant permission to click it. A `delivered` receipt confirms delivery, not that the application did what the user intended.
+V1–V19 are development milestones, not upstream npm releases. Reading text or locating a control does not grant permission to click it. A `delivered` receipt confirms delivery, not that the application did what the user intended.
 
 | Stage | Change | Results and limits |
 | --- | --- | --- |
@@ -35,7 +35,8 @@ V1–V18 are development milestones, not upstream npm releases. Reading text or 
 | V15 | [Check scroll direction](src/scroll-motion.ts), [detect conflicting delivery evidence](src/action-capability.ts), and [stop pending input on desktop activity](src/desktop-takeover.ts). | 24/24 native wheel movements and 8/8 browser movements matched the fixture logs. The takeover check uses an OS timestamp, not a continuous hook. |
 | V16 | [Opt-in local commands](src/quick-commands.ts) handle exact navigation phrases before a model turn. [Browser checks](src/web-quick.ts) verify the target and result. | In a local Pi RPC comparison, 12 direct scrolls used 0 model requests. A normal question still reached the provider. |
 | V17 | [Watch a window during planning](src/visual-sense.ts) and reject an old action after any observed change, even if the image returns to the original. | A transient signal was followed by a click in 6/6 unguarded cases and 0/10 guarded cases. This optional check adds latency. |
-| V18 | [Overlap local OCR with the end of a streamed reply](src/stream-plan.ts). One proposed scan or labelled canvas click; no speculative input. | 34 trusted single clicks and 12 exact reads across completed positive cases. No pointer events in 9 Chrome negative cases. The Edge run stopped during setup of another case. |
+| V18 | [Overlap local OCR with the end of a streamed reply](src/stream-plan.ts). One proposed scan or labelled canvas click; no speculative input. | 34 trusted single clicks and 12 exact reads across completed positive cases. No pointer events in 9 Chrome negative cases. The original Edge run stopped during setup of another case. |
+| V19 | [Reuse a verified search or preview workflow](src/workflow.ts) after a fresh check of the same window, controls and starting state. | In the three-step comparison, 4 → 2 provider requests and 6 → 1 computer tool calls. A hand-bundled script also used 2 requests. No action on a stored ID alone. |
 
 ## Benchmarks
 
@@ -94,6 +95,21 @@ The first interval ends when the local server receives the page's trusted click 
 
 55 completed cases, 4 provider requests each. Chrome completed 33; Edge completed 22 before case 23 failed to arm or return a usable image. Its remaining cases and the subsequent Windows fixture were not verified in that run. The warm comparison includes 3 Chrome and 2 Edge samples per path. The Chrome warm main interval actually rose from 1,118 to 1,152 ms. These small samples do not establish a speedup on a real provider. [Live harness](test/live/stream-plan.live.ts) · [Opt-in, restrictions and reproduction](docs/computer-resources.md#streaming-preflight-windows-fast-trial)
 
+A separate Edge follow-up completed all 33 cases and the Windows checks. Three passive runs with no input calls also recorded a stationary off-target mousemove before the first plan fragment. The fixture now logs those startup events separately and still checks every move during planning, every target move and every press. This does not identify the cause of the original interruption. The follow-up is not pooled into the V18 numbers.
+
+### V19: replay vs. writing the entire plan again
+
+On one disposable page per browser, each task fills a **new** term, clicks Search, waits for a result and opens Preview. The flow records a template only after every action and result is verified. First learning took 1,451 ms in Chrome and 1,270 ms in Edge, one sample each. Below: medians across 6 trials per strategy and delay (3 Chrome, 3 Edge), real Pi RPC with a **scripted loopback provider**, excluding browser setup, external fixture reset and teardown.
+
+| Per task | Separate turns | Full plan in one script | Reused workflow |
+| --- | ---: | ---: | ---: |
+| Provider HTTP requests | 4 | 2 | 2 |
+| Computer tool calls | 6 | 2 | 1 |
+| RPC turn, no added delay | 1,416.5 ms | 1,239.5 ms | 1,171 ms |
+| RPC turn, 250 ms added per request | 2,332 ms | 1,784.5 ms | 1,762.5 ms |
+
+With the added delay, reuse reduced the median by **24.42% vs. separate turns**, but only **1.23% vs. the full script**. On Edge alone it was 6.10% slower than the script. The single reuse call still reads the live interface internally. The separate-turn path lacks some of the extra identity checks of the other two. These are not cloud inference timings. [Browser cases](test/live/workflow.live.ts) · [Windows cases](test/live/native-flow.live.ts) · [Workflow contract](docs/computer-resources.md#verified-workflows-windows-fast-trial)
+
 ### Three detail panels: model round trips vs. local execution
 
 All three strategies used V14 with real Pi RPC, Codemode, disposable Chrome and local OCR. **The model provider was scripted.** Each strategy ran three times in rotating order. All 9 tasks passed, with 27/27 trusted clicks and corresponding completion events independently verified.
@@ -129,7 +145,8 @@ pi.cmd --no-session --no-extensions -e builtin:tool-search -e builtin:codemode -
 - With one eligible session-opened window, type `/computer-quick on` in Pi, then send `scroll down`, `a little more`, `previous tab` or `zoom in` as separate messages. Use `/computer-quick off` to leave. This session-only mode is off by default, expires after 120 seconds of inactivity and does not control existing personal windows. Tab switching and temporary viewport magnification are for supported disposable browsers only.
 - For a short planning pause, request `computer_read` with `views:["image","sense"]` or `views:["page-image","sense"]` on an eligible session-opened window. `computer_sense` returns events, not new input authority. A fresh read ends the monitor. Do not retry uncertain input.
 - Streaming preflight is **off by default**. In a trusted session on non-sensitive test data only, set `$env:PI_COMPUTER_USE_STREAM = '1'` before the launch command above. Local OCR of the already authorized image may start **before** the final tool approval; no early input or result release. Omit this flag if that is inappropriate.
-- Local validation passed `npm run typecheck` and **1,291 unit tests across 61 relevant files**. The V18 live checks are partial as noted above. This is not the entire CI suite or proof of universal app support. Native Windows background point clicks may still return `unknown`; browser success does not resolve that limitation.
+- Workflows are **off by default**. For a private test in Safe mode, set `$env:PI_COMPUTER_USE_WORKFLOW = '1'` before launching. Each run needs fresh authorization. A template is local to this session, window and document. It is not a macro recorder or authorization for sensitive actions.
+- Local validation passed `npm run typecheck`, **1,401 unit tests across 62 relevant files** and 4 live regression files. This is not the entire CI suite or proof of universal app support. Native Windows background point clicks may still return `unknown`; browser success does not resolve that limitation.
 
 ---
 

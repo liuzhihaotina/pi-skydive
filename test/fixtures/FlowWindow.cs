@@ -21,7 +21,8 @@ class FlowWindow {
         var field = new TextBox {Name="QueryField", AccessibleName="Query", Left=20, Top=55, Width=270, UseSystemPasswordChar=scenario=="password"};
         var submit = new Button {Name="Submit", Text="Search", Left=315, Top=50, Width=100, Height=35};
         var status = new Label {Name="Result", Text="Waiting", Left=20, Top=105, Width=260, Height=30};
-        var pick = new Button {Name="Pick", Text="Pick result", Enabled=false, Left=20, Top=150, Width=140, Height=35};
+        bool workflow=scenario=="workflow";
+        var pick = new Button {Name="Pick", Text=workflow?"Preview":"Pick result", Enabled=false, Left=20, Top=150, Width=140, Height=35};
         var wait = new Timer {Interval=scenario=="route"?90:340};
         int reported=0;
         field.TextChanged += delegate { record("input"); };
@@ -36,11 +37,27 @@ class FlowWindow {
             if (scenario!="slow") wait.Start();
         };
         wait.Tick += delegate {
-            wait.Stop(); status.Text=scenario=="route"?"Ready "+(++reported):"Found " + field.Text; pick.Enabled=true;
+            wait.Stop(); status.Text=workflow?"Ready":scenario=="route"?"Ready "+(++reported):"Found " + field.Text; pick.Enabled=true;
             if (scenario=="duplicate") f.Controls.Add(new Button {Text="Pick result", Left=190, Top=150, Width=140, Height=35});
             record("ready");
         };
-        pick.Click += delegate {record("pick");status.Text="Selected " + field.Text;pick.Enabled=false;};
+        pick.Click += delegate {record("pick");status.Text=workflow?"Selected":"Selected " + field.Text;pick.Enabled=false;};
+        if(workflow)f.Shown+=delegate{
+            System.Threading.Tasks.Task.Run(delegate{
+                string line;
+                while((line=Console.ReadLine())!=null){
+                    var cmd=line;
+                    f.BeginInvoke(new Action(delegate{
+                        status.Text="Waiting";pick.Enabled=false;
+                        if(cmd=="move")pick.Left=190;
+                        if(cmd=="rename")pick.Text="Changed";
+                        if(cmd=="relearn")pick.Text="Preview";
+                        if(cmd=="duplicate")f.Controls.Add(new Button{Name="Other",Text="Search",Left=425,Top=50,Width=95,Height=35});
+                        record("armed");
+                    }));
+                }
+            });
+        };
         f.Controls.AddRange(new Control[]{label,field,submit,status,pick});
         var selfClose = new Timer {Interval=90000}; selfClose.Tick += delegate {f.Close();};
         f.Shown += delegate {selfClose.Start();log.WriteLine("READY " + Process.GetCurrentProcess().Id + " " + f.Handle.ToInt64());};

@@ -36,6 +36,8 @@ export const flowParameters = Type.Object({
 }, { additionalProperties: false });
 export type FlowRequest = Static<typeof flowParameters>;
 interface Scheduled { action?: WebAction; active?: true;
+  /** Internal per-run binding, never accepted as a step field. */
+  workflow?:import("./workflow.ts").WorkflowGuard;
   /** Internal only: a routed button must still be the exact concrete element seen at preflight. */
   routeRef?: string;
   /** The router sampled the exact target and unsatisfied result in this operation. */
@@ -117,6 +119,7 @@ export function flowRequest(raw: unknown): { id: string; action: "status" | "wai
 export interface FlowReceipt {
   backend: "browser" | "native" | "visual" | "page-visual" | "monitor" | "page-monitor";
   timeline?: Timeline;
+  workflow?:import("./workflow.ts").WorkflowNote;
   id: string; outcome: "running" | "verified" | "stopped" | "cancelled" | "timed_out" | "unknown";
   phase: FlowTick["phase"]; verified_steps: number; total: number; samples: number; elapsed_ms: number;
   action_attempts: ActionAttempt[]; reason?: string;

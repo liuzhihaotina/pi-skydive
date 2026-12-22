@@ -15,6 +15,7 @@ import { AgentProfileInUseError, lockAgentProfile } from "./agent-profile-lock.t
 import type { WebAction, WebDownload, WebEvaluation, WebLaunchOptions, WebLogEntry, WebSnapshotOptions, WebTab, WebTarget, WebTimelineEvent } from "./web-browser.ts";
 import type { ConditionResult, UiCondition } from "./ui-conditions.ts";
 import type { FlowReply, FlowTick } from "./window-flow.ts";
+import type {WorkflowSurface, WorkflowGuard} from "./workflow.ts";
 import type { PageOfferRequest, Offer } from "./window-route.ts";
 import { pageDraft, type PageDraft, type PageDraftResult } from "./web-draft.ts";
 import { QuickPages } from "./web-quick.ts";
@@ -823,6 +824,65 @@ async function routeProbe(args: PageOfferRequest): Promise<Offer> {
   } finally { await Promise.allSettled(concrete.map(h=>h.dispose())); }
 }
 
+// The weak node registry is only a veto. It never returns a selector, live
+// handle or coordinate; every dispatch still resolves a fresh exact locator.
+const workflowKey=`pi-workflow-${randomUUID()}`;
+async function workflowProbe({revision,surface}:{revision:string;surface:WorkflowSurface},guard?:WorkflowGuard,
+    verify=false,element?:import("playwright-core").ElementHandle){
+  const tab=current(),page=tab.page;
+  const live=()=>!!revision && flowRevision()===revision && active===tab && tabs.length===1 && !tab.opener && page.frames().length===1;
+  if(!live() || await pageBlocked(tab) || !live())return "";
+  // Check even later controls up front, including accessible-name aliases
+  // (e.g. an aria-labelledby duplicate not visible in the literal text).
+  if(!guard){
+    const probes=surface.buttons.map(name=>page.getByRole("button",{name,exact:true,includeHidden:true}).count());
+    if(surface.field)probes.push(page.getByRole("textbox",{name:surface.field,exact:true,includeHidden:true}).count());
+    const counts=await untilDialog(tab,Promise.all(probes));
+    if(counts==="dialog" || counts.some(n=>n!==1) || !live())return "";
+  }
+  const proof=await untilDialog(tab,page.evaluate(({key,nonce,s,g,checkOnly,node})=>{
+    if(document.visibilityState!=="visible" || document.querySelector('iframe,object,embed,dialog[open],[aria-modal=true],input[type=password],input[type=file],input[autocomplete="one-time-code"]'))return;
+    const slots=window as unknown as Record<symbol,{nonce:string;next:number;ids:WeakMap<Element,number>}|undefined>;
+    const slot=Symbol.for(key),cache=slots[slot]??= {nonce,next:0,ids:new WeakMap<Element,number>()};
+    const ids:number[]=[];
+    // Method syntax keeps tsx's module-scoped __name helper out of the page.
+    const guard={safe(el:Element){
+      if(!el.isConnected || el.closest('form,label,a,[hidden],[inert],[contenteditable],[aria-hidden="true"],[role="dialog"],[role="alertdialog"]'))return false;
+      const b=el.getBoundingClientRect();
+      if(b.width<4 || b.height<4 || b.x<0 || b.y<0 || b.right>innerWidth || b.bottom>innerHeight || document.elementFromPoint(b.x+b.width/2,b.y+b.height/2)!==el)return false;
+      for(let v:Element|null=el;v;v=v.parentElement){const style=getComputedStyle(v);if(style.visibility!=="visible" || Number(style.opacity)!==1)return false;}
+      if(!cache.ids.has(el))cache.ids.set(el,++cache.next);
+      ids.push(cache.ids.get(el)!);return true;
+    }};
+    const results=Array.from(document.querySelectorAll('[data-testid]')).filter(e=>e.getAttribute('data-testid')===s.status);
+    const result=results[0];
+    if(results.length!==1 || !(result instanceof HTMLElement) || !['SPAN','P','DIV','OUTPUT'].includes(result.tagName) || result.childElementCount ||
+       !guard.safe(result) || result.innerText!==result.textContent || (!checkOnly && result.innerText!==(g?.before??s.initial)))return;
+    const controls:Element[]=[];
+    if(s.field){
+      const fs=Array.from(document.querySelectorAll('input,textarea,[role=textbox]')).filter(f=>f.getAttribute('aria-label')===s.field);
+      const field=fs[0];
+      if(fs.length!==1 || !(field instanceof HTMLInputElement) || field.type!=="text" || field.readOnly || field.disabled || field.form ||
+        field.hasAttribute('role') || field.hasAttribute('list') || field.hasAttribute('aria-labelledby') || !['','off'].includes(field.autocomplete) || !guard.safe(field) ||
+        field.value!==(!g || (!checkOnly && g.index===0)?"":g.query))return;
+      controls.push(field);
+    }
+    const all=Array.from(document.querySelectorAll('button,[role=button],input[type=submit],input[type=button]'));
+    for(const label of s.buttons){
+      const matches=all.filter(el=>el.textContent?.trim()===label || el.getAttribute('aria-label')===label || el.getAttribute('value')===label);
+      const b=matches[0];
+      if(matches.length!==1 || !(b instanceof HTMLButtonElement) || b.type!=="button" || b.form || b.hasAttribute('formaction') || b.childElementCount ||
+        (!g && label===s.buttons[0] && b.matches(':disabled,[aria-disabled=true]')) ||
+        b.innerText!==label || b.hasAttribute('aria-labelledby') || b.hasAttribute('role') || b.hasAttribute('popovertarget') ||
+        (b.hasAttribute('aria-label') && b.getAttribute('aria-label')!==label) || !guard.safe(b))return;
+      controls.push(b);
+    }
+    if(node && (!g || !(node instanceof Element) || controls[g.index]!==node || node.matches(':disabled,[aria-disabled=true]')))return;
+    return [cache.nonce,ids,location.href,document.title,performance.timeOrigin];
+  },{key:workflowKey,nonce:randomUUID(),s:surface,g:guard,checkOnly:verify,node:element}));
+  return proof && proof!=="dialog" && live()?createHash("sha256").update(JSON.stringify([revision,proof])).digest("hex"):"";
+}
+
 /** One read-only probe or one guarded dispatch. No plan, polling loop or automatic retry lives in this worker. */
 async function flow(tick: FlowTick, signal: AbortSignal): Promise<FlowReply> {
   const { revision, phase, step } = tick;
@@ -834,12 +894,16 @@ async function flow(tick: FlowTick, signal: AbortSignal): Promise<FlowReply> {
   const blocked = async () => changed() || await pageBlocked(tab) || changed();
   let attempted = false;
   try {
-    if (await blocked()) return stop("Page hidden, changed or blocked by a dialog.");
+    const binding=step.workflow;
+    if (!binding && await blocked()) return stop("Page hidden, changed or blocked by a dialog.");
+    if(binding && (await workflowProbe({revision,surface:binding},binding,phase==="verify")!==binding.proof || changed()))
+      return stop("Workflow controls, status or document changed.");
     const conditions = phase === "verify" ? [step.expect] : [...step.before, step.expect];
     const sample = await untilDialog(tab, check({ conditions }));
     if (sample === "dialog" || changed()) return stop("Tab, document or dialog changed.");
     if (sample.some(c => c.verdict === "unknown")) return stop("Ambiguous target or unreadable condition.");
     const satisfied = sample.at(-1)?.verdict === "satisfied";
+    if(binding && satisfied && sample.at(-1)?.observed!==step.expect.value)return stop("Not an exact workflow result.");
     if (phase === "verify") return { state: satisfied ? "matched" : "pending" };
     if (satisfied) return stop("Expected state already present before dispatch; no input sent for this step.");
     if (sample.slice(0, -1).some(c => c.verdict !== "satisfied"))
@@ -867,6 +931,8 @@ async function flow(tick: FlowTick, signal: AbortSignal): Promise<FlowReply> {
       const sensitive = await untilDialog(tab, element.evaluate(el => !(el instanceof Element) || !el.isConnected ||
         !!el.closest('input[type="password" i],input[type="file" i],[autocomplete="one-time-code" i],[autocomplete^="cc-" i]')));
       if (sensitive !== false || await blocked()) return stop("Sensitive control, dialog or changed page.");
+      if(binding && (await workflowProbe({revision,surface:binding},binding,false,element)!==binding.proof || changed()))
+        return stop("Workflow target changed at dispatch.");
       const timeout = Math.min(1000, Math.floor(deadline - performance.now()));
       if (changed() || timeout < 1) return stop("Stopped before dispatch.");
       pageFrame = undefined;
@@ -1240,7 +1306,7 @@ if ($p.ExitCode -ne 0) { throw 'The owned browser exited abnormally' }`;
 
 const quickPages=new QuickPages({active:()=>active,tabs:()=>tabs,revision:flowRevision,blocked:pageBlocked,
   geometry:readFrameGeometry,select:tab=>{active=byId(tab.id);}});
-const operations: Record<string, (args: never) => Promise<unknown>> = { open, approve, snapshot, act, check, screenshot, capturePageFrame, routeProbe, close };
+const operations: Record<string, (args: never) => Promise<unknown>> = { open, approve, snapshot, act, check, screenshot, capturePageFrame, routeProbe, workflowProbe, close };
 const input = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
 // A cancelled request may still be running. Never let close overtake an unfinished open or approval.
 let operationsTail: Promise<void> = Promise.resolve();

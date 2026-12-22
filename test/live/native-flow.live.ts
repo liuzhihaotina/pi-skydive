@@ -15,8 +15,9 @@ import { nativeIntent } from "../fixtures/route-intent.ts";
 
 // No personal windows or real app data. Only fixture registration/launch is supplied by the harness.
 // Lifetime checks, claims, UIA walks, semantic actions and verification go through the shipped Windows driver.
-const routed=process.env.LIVE_ROUTE==="1";
-const enabled = process.platform === "win32" && process.env.LIVE_MACHINE === "local" && (routed || process.env.LIVE_NATIVE_FLOW === "1");
+const workflow=process.env.LIVE_WORKFLOW_NATIVE==="1";
+const routed=!workflow && process.env.LIVE_ROUTE==="1";
+const enabled = process.platform === "win32" && process.env.LIVE_MACHINE === "local" && (workflow || routed || process.env.LIVE_NATIVE_FLOW === "1");
 const field = { role: "textbox", name: "Query" };
 const result = { test_id: "Result" };
 const steps = (term: string) => [
@@ -34,12 +35,14 @@ test.skipIf(!enabled)("local SAFE native flow: verified actions, interruption an
     await promisify(execFile)(join(process.env.SystemRoot!, "Microsoft.NET", "Framework64", "v4.0.30319", "csc.exe"),
       ["/nologo", "/target:winexe", `/out:${exe}`, resolve("test/fixtures/FlowWindow.cs")], { windowsHide: true });
     const probe = process.env.LIVE_FLOW_PROFILE === "1";
-    for (const scenario of routed ? ["route"] : probe ? ["ok"] : ["ok", "dialog", "duplicate", "resize", "rename", "slow", "cancel", "password"]) {
+    for (const scenario of workflow ? ["workflow"] : routed ? ["route"] : probe ? ["ok"] : ["ok", "dialog", "duplicate", "resize", "rename", "slow", "cancel", "password"]) {
       const title = `Flow test ${Date.now()}`, human = new HumanStop();
       const driver = new McpDriver({ command: bundled.command, bundled, runtime: "windows-desktop", escapeStop: true }, undefined, undefined, human, () => "Native flow test");
+      if(workflow)driver.enableTakeover();
       const s = new ComputerSession(driver, mode);
       const r = new ComputerResources(async () => s, () => s.close(), undefined, undefined, mode, true);
-      const off = human.onStop(() => { void r.cancelFlows(); });
+      if(workflow)r.enableWorkflows();
+      const off = human.onStop(() => { void r.revokeInput(); });
       const backend = driver.call.bind(driver);
       const trace: [string, number][] = [];
       const real: typeof driver.call = async (...args) => {
@@ -52,7 +55,7 @@ test.skipIf(!enabled)("local SAFE native flow: verified actions, interruption an
         if (name === "list_apps") return { content: [], structuredContent: { apps: [{ name: title, launch_path: "fixture:FlowWindow" }] } };
         if (name === "launch_app") {
           expect(args).toEqual({ launch_path: "fixture:FlowWindow" }); expect(child).toBeUndefined();
-          child = spawn(exe, [title, scenario], { stdio: ["ignore", "pipe", "ignore"] });
+          child = spawn(exe, [title, scenario], { stdio: [workflow?"pipe":"ignore", "pipe", "ignore"] });
           const lines = createInterface({ input: child.stdout!, crlfDelay: Infinity });
           const [ready] = await once(lines, "line", { signal: AbortSignal.timeout(10000) });
           const [marker, pid, handle] = String(ready).split(" ");
@@ -89,6 +92,37 @@ test.skipIf(!enabled)("local SAFE native flow: verified actions, interruption an
         expect(opened.details).toMatchObject({ status: "observed", mode: "safe", target: { pid: child!.pid, window_id: hwnd } });
         expect(claimed).toBe(true);
         const win = address(`computer:window/${opened.details.window_ref}`);
+        if(workflow){
+          const status={test_id:"Result"};let id="";
+          const steps=[{action:"click",target:{role:"button",name:"Search"},when:{target:status,value:"Waiting"},expect:{target:status,value:"Ready"}},
+            {action:"click",target:{role:"button",name:"Preview"},expect:{target:status,value:"Selected"}}];
+          for(const kind of ["learn","reuse","move","rename","relearn","duplicate"]){
+            events.length=sent.length=walks=screenshots=0;
+            if(kind!=="learn"){
+              child!.stdin!.write(kind+"\n");
+              for(let i=0;i<150&&!events.includes("armed");i++)await sleep(10);
+              expect(events).toEqual(["armed"]);await sleep(65);events.length=0;
+            }
+            const began=performance.now();
+            const observation=kind.endsWith("learn")?r.shorten(`computer:observation/${(await r.read(win,cwd,["full"]))!.details.observation_id}`):undefined;
+            const request=observation?{action:"run",observation,steps,workflow:{action:"learn"}}:
+              {action:"run",workflow:{action:"reuse",id,window:win.source}};
+            if(kind==="rename" || kind==="duplicate"){
+              await expect(r.flow(request,cwd)).rejects.toThrow();expect(sent).toEqual([]);expect(events).toEqual([]);
+              await expect(r.flow(request,cwd)).rejects.toThrow();expect(sent).toEqual([]);
+              console.log("WORKFLOW-WIN",JSON.stringify({kind,blocked:true,walks,sent}));continue;
+            }
+            const done=await r.flow(request,cwd);const ms=Math.round(performance.now()-began);
+            console.log("WORKFLOW-WIN",JSON.stringify({kind,ms,walks,screenshots,sent,events,outcome:done.outcome,state:done.workflow?.state,reason:done.reason}));
+            expect(done.outcome).toBe("verified");expect(done.workflow?.id).toBeTruthy();expect(done.workflow!.id).not.toEqual(id);
+            expect(events).toEqual(["submit","ready","pick"]);expect(sent).toEqual(["invoke","invoke"]);expect(screenshots).toBe(1);
+            id=done.workflow!.id!;
+            const check=(await r.read(win,cwd,["ui"]))!.details.ui!;
+            expect(check.elements.find(e=>e.automation_id==="Result")?.name).toBe("Selected");
+            await r.finishTurn(false);
+          }
+          continue;
+        }
         if(routed){
           const st=await r.read(win,cwd,["state"]);
           if(!(st?.details.state?.state as {foreground_at_target?:boolean})?.foreground_at_target)

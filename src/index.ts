@@ -87,6 +87,12 @@ export default async function computerUse(pi: ExtensionAPI): Promise<void> {
   let clearQuick:(()=>void)|undefined;
   if (provider.resources.fast) {
     const stats=registerComputerStats(pi);
+    if(process.env.PI_COMPUTER_USE_WORKFLOW==="1"){
+      provider.resources.enableWorkflows();
+      pi.on("session_start",()=>{provider.resources.workflows?.clear();});
+      pi.on("session_tree",()=>provider.resources.revokeInput());
+      pi.on("session_shutdown",()=>{provider.resources.workflows?.clear();});
+    }
     const streaming=process.env.PI_COMPUTER_USE_STREAM;
     if(streaming==="1" || streaming==="serial")
       registerPlanningStream(pi,provider.resources.enableStream(streaming==="1"?"overlap":"serial",(kind,ms)=>stats.preflight(kind,ms)));

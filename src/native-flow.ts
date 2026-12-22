@@ -6,6 +6,7 @@ import { evaluateNative, type UiCondition } from "./ui-conditions.ts";
 import type { UiElement, UiResource } from "./ui-resources.ts";
 import type { Action, ComputerResult, WindowTarget } from "./session.ts";
 import type { FlowPlan, FlowReply, FlowTick } from "./window-flow.ts";
+import {fingerprint,type WorkflowSurface} from "./workflow.ts";
 
 /** A plan is grounded in the original layout. A token, unlike this signature, belongs to one fresh walk only. */
 function controlKey(e: UiElement) {
@@ -31,6 +32,22 @@ function inspect(view: ComputerResult, window: WindowTarget) {
       ui.elements.some(e => e.role === "Dialog" || e.password || e.in_web_content))
     throw Error("Window hidden, disabled, sensitive, embedded or interrupted by a dialog.");
   return { ui, layout: { desktop: desktop.desktop_id, title: state.window_title, bounds, root: controlKey(roots[0]) } };
+}
+// UIA tokens are single-use. Store a non-actionable control signature instead;
+// names, capability and AutomationId must match on every live walk.
+export function nativeWorkflowProof(view:ComputerResult,window:WindowTarget,t:WorkflowSurface,expected?:string){
+  if(t.field)throw Error("A saved native flow is limited to Invoke buttons.");
+  const {ui,layout}=inspect(view,window);
+  const names=t.buttons.map(name=>{
+    const matches=queryNative(ui,nativeSelector({role:"button",name,exact:true})),e=matches[0];
+    if(matches.length!==1 || !safeControl(e) || e.role!=="Button" || !e.automation_id || !e.actions.includes("invoke") ||
+       ui.elements.filter(v=>v.automation_id===e.automation_id).length!==1)throw Error("Missing or ambiguous workflow button");
+    return [name,e.automation_id,e.class_name];
+  });
+  const statuses=ui.elements.filter(e=>e.automation_id===t.status),s=statuses[0];
+  if(statuses.length!==1 || !safeControl(s) || s.role!=="Text" || (expected!==undefined && (s.value??s.name)!==expected))
+    throw Error("Unexpected workflow status");
+  return fingerprint([layout.desktop,layout.title,window,layout.root.className,names,s.automation_id,s.class_name]);
 }
 function measure(ui: UiResource, condition: UiCondition) {
   const found = queryNative(ui, condition.selector!);
@@ -81,6 +98,12 @@ export class NativeFlow {
     const { phase, step } = tick;
     const { ui, layout } = inspect(view, this.window);
     if (!isDeepStrictEqual(this.layout, layout)) return stop("Window title or layout changed.");
+    if(step.workflow){
+      try{
+        const proof=nativeWorkflowProof(view,this.window,step.workflow,phase==="verify"?undefined:step.workflow.before);
+        if(proof!==step.workflow.proof)return stop("Workflow control identity changed.");
+      }catch{return stop("Workflow surface or state changed.");}
+    }
     const expected = measure(ui, step.expect);
     if (expected === "unknown") return stop("Ambiguous or unreadable result.");
     if (phase === "verify") {
