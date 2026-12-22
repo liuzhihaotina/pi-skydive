@@ -15,9 +15,10 @@ import { computerAction } from "../../src/provider.ts";
 import { scrollPlan } from "../../src/computer-tools.ts";
 
 const listing=process.env.LIVE_LIST_NATIVE==="1";
+const waking=process.env.LIVE_WAKE_NATIVE==="1";
 const sensing=process.env.LIVE_SENSE_NATIVE==="1";
 const shortcuts=process.env.LIVE_QUICK_NATIVE==="1";
-const enabled=process.platform==="win32" && process.env.LIVE_MACHINE==="local" && (process.env.LIVE_SCROLL_MOTION==="1" || shortcuts || sensing || listing);
+const enabled=process.platform==="win32" && process.env.LIVE_MACHINE==="local" && (process.env.LIVE_SCROLL_MOTION==="1" || shortcuts || sensing || listing || waking);
 const quick=process.env.LIVE_MOTION_QUICK==="1";
 // The native wheel and its capture id must target only the test form. The
 // application writes its own signed displacement after painting the new list.
@@ -53,7 +54,7 @@ test.skipIf(!enabled)("SAFE: real posted wheel, cropped and full evidence, one d
       console.log('Motion fixture: unexpected operation or target',name);blocked=true;throw Error("Unexpected target or operation");
     }
     if(name==="scroll_at"){
-      if(!claimed || !tracking || (listing?sends>=8:sends>0) || human.stopped || !args.capture_id || args.capture_id!==latest ||
+      if(waking || !claimed || !tracking || (listing?sends>=8:sends>0) || human.stopped || !args.capture_id || args.capture_id!==latest ||
         args.delivery_mode!=="background" || args.unit!=="wheel_detents" || args.delta_x!==0 || Math.abs(Number(args.delta_y))!==detents ||
         args.x!==centreX || args.y!==centreY){
           console.log('Motion fixture: wheel rejected',{claimed,tracking,sends,stopped:human.stopped,fresh:latest===args.capture_id,
@@ -78,7 +79,7 @@ test.skipIf(!enabled)("SAFE: real posted wheel, cropped and full evidence, one d
   try {
     await promisify(execFile)(join(process.env.SystemRoot!,"Microsoft.NET","Framework64","v4.0.30319","csc.exe"),
       ["/nologo","/target:winexe",`/out:${exe}`,resolve("test/fixtures/ScrollWindow.cs")],{windowsHide:true});
-    await s.beginDesktopActivity("Test a private painted list with background wheel input");
+    await s.beginDesktopActivity(waking?"Observe color changes in a temporary test form":"Test a private painted list with background wheel input");
     const opened=await r.perform(at("computer:machine/local"),cwd,JSON.stringify({action:"open",app:title}));
     expect(opened.details).toMatchObject({mode:"safe",status:"observed",target:{pid:child!.pid,window_id:hwnd}});expect(claimed).toBe(true);
     const win=at("computer:window/"+opened.details.window_ref),viewport=at(win.source+"/centre");
@@ -123,7 +124,7 @@ test.skipIf(!enabled)("SAFE: real posted wheel, cropped and full evidence, one d
       }
       return;
     }
-    if(sensing){
+    if(sensing || waking){
       let samples=0;
       const companion=driver.companion.bind(driver);
       driver.companion=()=>{
@@ -133,6 +134,35 @@ test.skipIf(!enabled)("SAFE: real posted wheel, cropped and full evidence, one d
           samples++;return read(name,args,signal);
         };return peer;
       };
+      if(waking){
+        const set=async(scene:string)=>{
+          child!.stdin!.write('wake-'+scene+'\n');
+          await expect.poll(()=>events.at(-1),{timeout:2000,interval:8}).toBe('armed wake-'+scene);
+        };
+        const box={x:138,y:128,width:40,height:32};
+        for(const [i,mode] of ['warm','fixed','adaptive','adaptive','fixed','fixed','adaptive','other','ocr','timeout'].entries()){
+          await set('gray');await sleep(100);samples=shots=walks=sends=0;tracking=true;
+          const image=(await r.read(win,cwd,['image']))!,observation='computer:observation/'+image.details.observation_id;
+          expect(image.details.status).toBe('observed');
+          const start=performance.now();let change=0;
+          const event=mode==='timeout'?Promise.resolve():sleep(mode==='warm'?620:1630).then(async()=>{
+            if(human.stopped)return;
+            await set(mode==='other'?'red':'green');change=performance.now();
+          });
+          const res=await r.until({action:'until',observation,signals:[{...box,color:'#00ff00'},{...box,color:'#ff0000'}],
+            interval_ms:80,...(mode==='fixed'?{}:{idle_ms:320}),timeout_ms:mode==='timeout'?1250:5000,
+            anchor:{x:29,y:66,width:30,height:24},...(mode==='ocr'?{readback:{signal:1,language:'en-US',x:246,y:115,width:130,height:48}}:{})},cwd);
+          const end=performance.now();tracking=false;await event;
+          console.log('WAKE-WIN',JSON.stringify({i,mode,shots,walks,sends,samples,paint:change?Math.round(change-start):null,
+            latency:change?Math.round(end-change):null,elapsed:Math.round(end-start),...res}));
+          expect(human.stopped).toBe(false);expect(blocked).toBe(false);expect(sends+walks).toBe(0);
+          expect(r.grantsAuthority(at(observation))).toBe(false);expect(res.effect).toBe('not-applied');
+          expect(res.outcome).toBe(mode==='timeout'?'timed_out':'observed');
+          expect(res.signal).toBe(mode==='timeout'?undefined:mode==='other'?2:1);
+          if(mode==='ocr')expect(res.text).toBe('Search');
+        }
+        return;
+      }
       child!.stdin!.write("normal\n");await sleep(110);
       const image=await r.read(win,cwd,["image","sense"]);const id=image!.details.sense!.id;
       expect(image!.details.sense!.state).toBe("watching");await sleep(420);

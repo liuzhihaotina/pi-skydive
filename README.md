@@ -14,7 +14,7 @@ Pi Skydive is an experimental Windows desktop and browser automation extension f
 
 ## What changed
 
-V1–V22 are development milestones, not upstream npm releases. Reading text or locating a control does not grant permission to click it. A `delivered` receipt confirms delivery, not that the application did what the user intended.
+V1–V23 are development milestones, not upstream npm releases. Reading text or locating a control does not grant permission to click it. A `delivered` receipt confirms delivery, not that the application did what the user intended.
 
 | Stage | Change | Results and limits |
 | --- | --- | --- |
@@ -40,6 +40,7 @@ V1–V22 are development milestones, not upstream npm releases. Reading text or 
 | V20 | [Read a visual list across screens](src/visual-list.ts). Register the overlap, OCR only newly revealed cells, and retain the positions of repeated records. | A 20-row synthetic list needed 5 verified wheel requests with no intermediate model turns. This reads visible cells, not unopened detail pages. |
 | V21 | [Lower reasoning effort for one declared visual step](src/computer-pace.ts) on a session-owned Safe window. | 132/132 designated sequences used `max → low → max` on a scripted provider. No change to the model or global thinking level. |
 | V22 | [Deduplicate old screenshots](src/visual-history.ts) in the outgoing context only. | Across 51 requests on a repeating chart, inline image occurrences fell from 390 to 72. Original history and full current frames kept. |
+| V23 | [Wait for alternative visual signals](src/visual-wake.ts), with optional activity hints and local text readback. | A single call waits for 1–4 colors. Page events can shorten an idle pause, never authorize input. |
 
 ## Benchmarks
 
@@ -176,6 +177,33 @@ Real Pi RPC with a scripted loopback provider. Six paired sessions per setting (
 
 To reproduce, use the V21 PowerShell setup above. Before the test command, set `$env:LIVE_HISTORY = 'exact'` or `'off'`. For the changing chart add `$env:LIVE_HISTORY_SCENE = '1'` and also test `'compact'`. Each run uses a fresh process. [History policy](docs/computer-resources.md#screenshot-history-windows-fast-trial) · [Wire audit](test/fixtures/history-audit.ts)
 
+### V23: wait locally for a visual result or error
+
+A single `computer_sense` call can now wait for one of several known indicators. It can optionally slow down when quiet and use disposable-page activity to schedule an earlier screenshot. **Only pixels confirm a signal.** It does not click, type, or call the model in the background.
+
+Real Pi RPC, scripted local provider, temporary Chrome and Edge canvas. Medians from 6 runs per strategy (3 per browser; artificial task delays 1,980 / 2,460 / 2,840 ms). The polling script waited 200 ms between status decisions. Sample counts exclude the original read. Return latency is measured from the fixture's local draw report to receipt of the result-bearing HTTP request, not literal display latency.
+
+| Strategy | HTTP requests | Computer tools | Wait samples | Return latency | RPC turn |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Scripted status polling | 13 | 13 | 15 | 560.5 ms | 3,042.5 ms |
+| V17 start + wait | 2 | 3 | 14.5 | 406 ms | 2,854.5 ms |
+| V23 fixed | 2 | 2 | 14.5 | 413.5 ms | 2,885 ms |
+| V23 adaptive | 2 | 2 | 9 | 668 ms | 3,099 ms |
+| V23 adaptive + page hints | 2 | 2 | 9 | 399 ms | 2,861.5 ms |
+
+V17 already avoided repeated provider calls. With page hints, V23 used **37.93% fewer median samples** than fixed sampling, not a comparable end-to-end speedup. Only 5/6 runs used an early hint; timers still matter. **Backoff alone was slower** and can miss brief changes. Fixed waits remain the default. In a separate Windows form test (6 runs per strategy), median samples fell from 15 to 8. These counts do not measure CPU or cloud inference.
+
+[Contract and example](docs/computer-resources.md#one-shot-visual-wait-windows-fast-trial) · [Loopback test](test/live/wake.live.ts). Reproduce on an idle Windows desktop after setup. Use a fresh PowerShell, repeat with `LIVE_WAKE_EDGE=1` for Edge and stop on intervention.
+
+```powershell
+$env:PI_QUICK_CLI = Join-Path (npm.cmd root -g) '@earendil-works/pi-coding-agent/dist/bundle/cli.js'
+$env:LIVE_MACHINE = 'local'
+$env:LIVE_WAKE = '1'
+$env:LIVE_WAKE_FULL = '1'
+$env:LIVE_WAKE_EDGE = '0'
+npm.cmd run test:live -- test/live/wake.live.ts --maxWorkers=1 --bail=1 --reporter=verbose
+```
+
 ### Three detail panels: model round trips vs. local execution
 
 All three strategies used V14 with real Pi RPC, Codemode, disposable Chrome and local OCR. **The model provider was scripted.** Each strategy ran three times in rotating order. All 9 tasks passed, with 27/27 trusted clicks and corresponding completion events independently verified.
@@ -216,7 +244,7 @@ pi.cmd --no-session --no-extensions -e builtin:tool-search -e builtin:codemode -
 - For [one-step reasoning pace](docs/computer-resources.md#one-step-reasoning-pace-windows-fast-trial), use `/computer-pace status`, `/computer-pace on` or `/computer-pace off` while idle. Off by default except in a matching development profile. `PI_COMPUTER_USE_PACE=0` removes the option.
 - Use `/computer-history status` to check screenshot handling. The development profile defaults to `exact`; `/computer-history off` disables it. The feature is off by default without a profile. Never use a historical crop or label to target input.
 - For a trusted local checkout, the [optional development profile](docs/computer-resources.md#local-development-profile-and-idle-reload) supports type-checked reloads while idle. Use `/skydive status` to see the loaded revision, feature flags and watch state.
-- Local validation passed `npm run typecheck` and **1,805 unit tests across 66 relevant files**. The original V18 Chrome regression recorded two unexpected pre-plan moves. A passive control reproduced them without input calls; isolating browser launch from the test page passed all 6 cases. V20 live validation was partial on Edge. This is not the entire CI suite or proof of universal app support. Native Windows background point clicks may still return `unknown`; browser success does not resolve that limitation.
+- Local validation passed `npm run typecheck` and **1,934 unit tests across 67 relevant files**. The original V18 Chrome regression recorded two unexpected pre-plan moves. A passive control reproduced them without input calls; isolating browser launch from the test page passed all 6 cases. V20 live validation was partial on Edge. This is not the entire CI suite or proof of universal app support. Native Windows background point clicks may still return `unknown`; browser success does not resolve that limitation.
 
 ---
 

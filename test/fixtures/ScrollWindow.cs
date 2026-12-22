@@ -32,6 +32,14 @@ class ScrollWindow : Form {
         var g=e.Graphics;
         g.FillRectangle(Brushes.DarkSlateBlue,0,0,760,38);
         g.DrawString("V15   /   Test catalogue",Font,Brushes.White,25,6);
+        if(scene.StartsWith("wake-")){
+            g.FillRectangle(Brushes.Black,24,60,40,40);
+            g.FillRectangle(Brushes.White,44,60,20,40);
+            Brush fill=scene=="wake-red"?Brushes.Red:scene=="wake-green"?Brushes.Lime:Brushes.Gray;
+            g.FillRectangle(fill,118,110,84,74);
+            g.DrawString("Search",Font,Brushes.Black,260,126);
+            return;
+        }
         if(scene.StartsWith("list-")){
             var names=new string[]{"Atlas","Maple","River","Cedar","Delta","Storm","Oak","Azure","Pine","Polar"};
             var teams=new string[]{"Robotics","Vision","Data","Control","Speech","Platform","Planning"};

@@ -93,6 +93,7 @@ export default async function computerUse(pi: ExtensionAPI): Promise<void> {
   let clearQuick:ReturnType<typeof registerQuickCommands>|undefined;
   if (provider.resources.fast) {
     const stats=registerComputerStats(pi);
+    provider.resources.wakeStats=stats.wake.bind(stats);
     const history=process.env.PI_COMPUTER_USE_HISTORY;
     if(history===undefined || history==="1" || history==="compact")
       registerVisualHistory(pi,provider.resources,humanStop,stats,history==="compact"?"compact":history==="1" || profile?"exact":"off");

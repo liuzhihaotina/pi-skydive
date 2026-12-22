@@ -19,6 +19,7 @@ import type {WorkflowSurface, WorkflowGuard} from "./workflow.ts";
 import type { PageOfferRequest, Offer } from "./window-route.ts";
 import { pageDraft, type PageDraft, type PageDraftResult } from "./web-draft.ts";
 import { QuickPages } from "./web-quick.ts";
+import { duringSample, idlePulse } from "./web-pulse.ts";
 import { ariaTreeFromYaml, matchesAriaTemplate } from "./aria-match.ts";
 import { elementRect, framePoint, matchesViewport, pageImageSize, type CssBox, type Derive, type PageFrame, type PageGeometry } from "./web-geometry.ts";
 
@@ -52,7 +53,7 @@ let active: Tab | undefined;
 /** Only the latest viewport capture of this browser can ground a click. */
 interface FrameBinding { frame: PageFrame; tab: Tab; geometry: FrameGeometry[]; revision?: string; origin: string; capturedAt: number; spent?: boolean;
   originalPng?: Buffer; probe?: {id:string;started:number;equal:boolean}; streamViewport?:boolean;
-  list?:"sample"|"sent"|"settle" }
+  list?:"sample"|"sent"|"settle"; samplePulse?:boolean }
 // Fingerprint only the local viewport PNG, before any display scaling. No pixels in the proof.
 const pngFingerprint=(png:Buffer)=>createHash("sha256").update(png).digest();
 let pageFrame: FrameBinding | undefined;
@@ -1176,11 +1177,35 @@ async function clickPageFrame(action: WebAction & { frameId?: string; senseProof
 /** Each visual tick inherits the original page frame's tab, document and exact scroll/zoom geometry.
  * Only the most recent fresh frame may be clicked, once. No locator, page history or snapshot read. */
 async function visualFrame(args: { origin:string; frameId?:string; point?:{ x:number; y:number }; relocated?:boolean; routed?:boolean; preview?:boolean; passive?:boolean;
-    list?:"sample"|"wheel"|"settle";detents?:number }, signal: AbortSignal) {
+    list?:"sample"|"wheel"|"settle";detents?:number;pulse_ms?:number;watch_pulse?:boolean }, signal: AbortSignal) {
   const prior = pageFrame;
+  if(args.watch_pulse){
+    if(!prior?.originalPng || !args.passive || prior.origin!==args.origin || prior.tab!==active || attached ||
+       prior.spent || prior.list || args.list || args.point || args.frameId || args.pulse_ms!==undefined ||
+       tabs.length!==1 || prior.tab.opener || prior.revision!==flowRevision())return {state:"stop" as const};
+    prior.samplePulse=false;
+    // An event during capture may arrive after the compositor took the shot.
+    // Latch one bit for the next idle decision, not an unbounded event queue.
+    return duringSample(prior.tab.page,signal,()=>sampleVisualFrame(args,signal),()=>{prior.samplePulse=true;});
+  }
+  return sampleVisualFrame(args,signal);
+}
+
+async function sampleVisualFrame(args:Parameters<typeof visualFrame>[0],signal:AbortSignal){
+  const prior=pageFrame;
   const stop = () => ({ state:"stop", reason:"The page, viewport or visual frame changed." });
   if (!prior?.revision || prior.origin !== args.origin || prior.tab !== active || signal.aborted ||
       prior.revision !== flowRevision() || await pageBlocked(prior.tab) || signal.aborted) return stop();
+  if(args.pulse_ms!==undefined){
+    const ms=args.pulse_ms,tab=prior.tab,page=tab.page;
+    if(!args.passive || !Number.isInteger(ms) || ms<1 || ms>500 || args.list || args.frameId || args.point ||
+       attached || prior.list || prior.spent || prior.frame.id!==args.origin || !prior.originalPng || tabs.length!==1 || tab.opener)return stop();
+    const live=()=>!tab.dialog && pageFrame===prior && prior.revision===flowRevision();
+    const pulse=prior.samplePulse?"during":await idlePulse(page,tab.onDialog,live,ms,signal);
+    prior.samplePulse=false;
+    if(pulse==="lost" || signal.aborted || !live())return stop();
+    return {pulse};
+  }
   if(args.list){
     // Page geometry and hit testing are vetoes only. List content, registration
     // and stopping decisions come from screenshots, never DOM text or scrollTop.

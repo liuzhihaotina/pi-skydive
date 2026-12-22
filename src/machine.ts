@@ -35,6 +35,7 @@ const WORKER_FILES: [string, string][] = [
   ["src/web-worker.ts", fileURLToPath(new URL("./web-worker.ts", import.meta.url))],
   ["src/web-draft.ts", fileURLToPath(new URL("./web-draft.ts", import.meta.url))],
   ["src/web-quick.ts", fileURLToPath(new URL("./web-quick.ts", import.meta.url))],
+  ["src/web-pulse.ts", fileURLToPath(new URL("./web-pulse.ts", import.meta.url))],
   ["src/agent-profile-lock.ts", fileURLToPath(new URL("./agent-profile-lock.ts", import.meta.url))],
   ["src/browser-command-line.ts", fileURLToPath(new URL("./browser-command-line.ts", import.meta.url))],
   ["src/aria-match.ts", fileURLToPath(new URL("./aria-match.ts", import.meta.url))],

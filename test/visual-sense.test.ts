@@ -141,6 +141,55 @@ async function fixture(guarded=true,fast=true){
   return {cfg,human,cwd,driver,peer,r,win,observation,read,arm,scroll};
 }
 
+test.each(["ok","cancel","mode","activity","revoke","human","clock","geometry","permission","retired","guard","deadline"])("one-shot until spends the view and cannot be used for later input: %s",async kind=>{
+  const f=await fixture(),activity=new DesktopActivity(new VisualSettings(),()=>"chart",f.human);
+  activity.attach({send:async()=>true});await activity.begin("Check a private color");
+  f.driver.desktopActivity=activity;
+  const ctrl=new AbortController(),args={action:"until",observation:f.observation,signals:[green],interval_ms:60,timeout_ms:kind==="deadline"?520:2400};
+  try{
+    if(kind==="retired"){await f.read();await expect(f.r.until(args,f.cwd)).rejects.toThrow();return;}
+    if(kind==="guard"){await f.arm();await expect(f.r.until(args,f.cwd)).rejects.toThrow();return;}
+    if(kind==="clock")f.driver.takeover?.arm(f.cfg.tick);
+    const pending=f.r.until(args,f.cwd,ctrl.signal);
+    await vi.waitFor(()=>expect(f.peer.call).toHaveBeenCalled());
+    await expect(f.r.until(args,f.cwd)).rejects.toThrow();
+    await expect(f.scroll()).rejects.toThrow();await expect(f.arm()).rejects.toThrow();
+    if(kind==="cancel")ctrl.abort();
+    if(kind==="mode")f.cfg.mode="yolo";
+    if(kind==="revoke")await f.r.revokeInput();
+    if(kind==="activity")await activity.end("completed");
+    if(kind==="human")f.human.stop();
+    if(kind==="clock")f.cfg.tick++;
+    if(kind==="geometry")f.cfg.layout++;
+    if(kind==="permission")f.cfg.live=false;
+    if(kind!=="deadline")f.cfg.pixels=b;
+    const report=await pending;
+    expect(report.effect).toBe("not-applied");
+    if(kind==="ok")expect(report).toMatchObject({outcome:"observed",signal:1});
+    else {expect(report.outcome).not.toBe("observed");expect(report.signal).toBeUndefined();}
+    if(kind==="deadline")expect(report.outcome).toBe("timed_out");
+    if(kind==="clock" || kind==="human"){expect(f.human.stopped).toBe(true);expect(report.reason).toMatch(/human_stop/);}
+    expect(f.r.grantsAuthority(f.r.address(f.observation))).toBe(false);
+    await expect(f.scroll()).rejects.toThrow(/retired/);
+    expect(f.driver.call).not.toHaveBeenCalled();
+    if(kind==="ok")expect(await f.read()).not.toBe(f.observation);
+  }finally{ctrl.abort();await f.r.closeAll();}
+});
+test.each(["unguarded","fast off","no activity","previous stop","yolo","mixed view","full","cancelled","page hints","remote"])("no unscoped visual wait: %s",async kind=>{
+  const f=await fixture(kind!=="unguarded",kind!=="fast off"),activity=new DesktopActivity(new VisualSettings(),()=>"chart",f.human);
+  activity.attach({send:async()=>true});if(kind!=="no activity")await activity.begin("Observe a chart");
+  f.driver.desktopActivity=activity;
+  try{
+    if(kind==="yolo")f.cfg.mode="yolo";if(kind==="previous stop")f.human.stop();
+    let observation=f.observation;
+    if(kind==="full")observation="computer:observation/"+(await f.r.read(f.win,f.cwd,["full"]))!.details.observation_id;
+    if(kind==="remote")observation="computer:machine/lab/display/primary";
+    await expect(f.r.until({action:"until",observation,signals:[green],timeout_ms:900,
+      ...(kind==="page hints"?{page_events:true,idle_ms:200}:kind==="mixed view"?{after:0}:{})},f.cwd,
+      kind==="cancelled"?AbortSignal.abort():undefined)).rejects.toThrow();
+    expect(f.peer.call).not.toHaveBeenCalled();
+  }finally{await f.r.closeAll();}
+});
 test.each(["ordinary","off","unguarded","not active","new view","release","stopped","mode","full","stale alias","viewport","popup","sense"])("history provenance is limited to current local SAFE image reads: %s",async kind=>{
   const f=await fixture(kind!=="unguarded"),activity=new DesktopActivity(new VisualSettings(),()=>"chart",f.human);
   try{

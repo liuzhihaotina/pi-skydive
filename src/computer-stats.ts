@@ -10,6 +10,7 @@ export class ComputerStats {
     plans:{prepared:number;claimed:number;discarded:number;overlap:number};
     pace:Record<import("./computer-pace.ts").PaceSignal,number>;
     history:import("./visual-history.ts").HistoryCounts;
+    wakes:{calls:number;observed:number;frames:number;slow:number;early:number};
     lane:"normal"|"low";latency:Record<"normal"|"low",{count:number;ms:number}>;
   };
   private last?: string;
@@ -23,7 +24,11 @@ export class ComputerStats {
     this.run ??= { start: this.clock(), turns:0, requests:0, calls:0, errors:0, routeCalls:0, active:new Set(), busy:0, since:0, scans:0, reads:0, gaps:0, longestGap:0,
       outputs:0, outputWait:0, longestWait:0, textStarts:0,plans:{prepared:0,claimed:0,discarded:0,overlap:0},
       pace:{offered:0,skipped:0,fast:0,review:0,blocked:0},history:{passes:0,duplicates:0,crops:0,removed:0,added:0,ms:0},
-      lane:"normal",latency:{normal:{count:0,ms:0},low:{count:0,ms:0}} };
+      wakes:{calls:0,observed:0,frames:0,slow:0,early:0},lane:"normal",latency:{normal:{count:0,ms:0},low:{count:0,ms:0}} };
+  }
+  wake(observed:boolean,frames:number,slow:number,early:number){
+    const w=this.run?.wakes;if(!w)return;
+    w.calls++;if(observed)w.observed++;w.frames+=frames;w.slow+=slow;w.early+=early;
   }
   history(sample:import("./visual-history.ts").HistoryCounts){
     const h=this.run?.history;if(!h)return;
@@ -90,6 +95,7 @@ export class ComputerStats {
       (r.pace.offered?`Pace: ${r.pace.offered} offered, ${r.pace.fast} low requested, ${r.pace.review} normal follow-ups, `+
         `${r.pace.skipped} skipped, ${r.pace.blocked} blocked. Mean first output by requested lane: `+
         `normal ${mean(r.latency.normal)}, low ${mean(r.latency.low)}. Different tasks, not an A/B comparison. `:"")+
+      (r.wakes.calls?`Visual waits: ${r.wakes.observed}/${r.wakes.calls} observed, ${r.wakes.frames} samples, ${r.wakes.slow} extended pauses, ${r.wakes.early} page hints. `:"")+
       (r.history.passes?`History: ${r.history.passes} modified context copies, ${r.history.duplicates} repeats omitted, ${r.history.crops} old patches, `+
         `${r.history.removed-r.history.added} fewer base64 characters, ${Math.round(r.history.ms)} ms on changed projections. `:"")+
       "Intervals can overlap and include network, scheduling and other work; not pure inference time or billing.";

@@ -26,6 +26,7 @@ import { SemanticPins, parseFind } from "./visual-query.ts";
 import { WindowsInk } from "./vision-ocr.ts";
 import { PreviewScan, ScanReader, scanRequest, type ScanItem } from "./visual-scan.ts";
 import { RegionObserver } from "./visual-memory.ts";
+import { waitForVisual, wakeRequest, type WakeReport } from "./visual-wake.ts";
 import { senseRequest, VisualSense, type SenseGrab, type SenseReport } from "./visual-sense.ts";
 import { listRequest,readVisualList,type ListReport } from "./visual-list.ts";
 import { ListLease } from "./list-lease.ts";
@@ -1759,6 +1760,52 @@ export class ComputerResources {
     const cancel=signal?AbortSignal.any([signal,staged.stop]):staged.stop;
     const result=await this.guardedInput(w,address,click,cwd,cancel);
     return {...result,details:{...result.details,preflight:staged.timing}};
+  }
+
+  get localStopped(){return !!this.local?.desktopStopped;}
+  wakeStats?:(observed:boolean,frames:number,slow:number,early:number)=>void;
+  /** A one-shot wait has no public sensor id and no path to guarded input.
+   * It spends its source on every terminal outcome, including timeout. */
+  async until(raw:unknown,cwd:string,signal?:AbortSignal):Promise<WakeReport>{
+    const p=wakeRequest(raw),start=performance.now(),session=this.local,epoch=this.flowEpoch;
+    if(!this.fast || !session || this.getMode()!=="safe" || !session.desktopActivity?.active || signal?.aborted ||
+       this.recognizing || this.sensing || this.routes.size)throw new ComputerRequestError("No idle local wait source.");
+    const source=this.visualSource(p.observation,session),ref=source.window,page=source.source.startsWith("frame:");
+    const origin=page?source.source.slice(6):source.source;
+    const eligible=()=>session===this.local && epoch===this.flowEpoch && this.getMode()==="safe" &&
+      !!session.desktopActivity?.active && !session.desktopStopped && !signal?.aborted && source.valid() &&
+      session.quickTargets().some(t=>t.ref===ref && t.kind===(page?"page":"window"));
+    this.checkFresh(ref);
+    if(!eligible() || this.remoteWindow(ref) || !!p.page_events && !page)throw new ComputerRequestError("No eligible wake source.");
+    const state=page?undefined:this.snapshot(origin).result.details;
+    if(state && (state.popup_hint || state.granularity!=="image" || state.captured?.ui))throw new ComputerRequestError("Explicit image only.");
+    const layout=state?captureLayout(state.state!,session.windowTarget(ref)!,session.windowFrame(ref)!.size):undefined;
+    const job=this.reserveSensor(ref);this.recognizing=job;
+    const timeout=AbortSignal.timeout(p.timeout_ms??10000);
+    const cancel=AbortSignal.any([job.signal,timeout,...(signal?[signal]:[])]);
+    const live=()=>eligible() && !job.signal.aborted && this.routes.get(ref)===job && this.recognizing===job;
+    try{
+      const owner=await this.routeOwner.run(job,()=>this.route(cwd,{window_ref:ref},cancel));
+      if(owner.session!==session || !live() || cancel.aborted)throw new ComputerRequestError("Wait source changed.");
+      const grab:SenseGrab=async(observer,stop,budget)=>{
+        if(!live() || stop.aborted || budget<=0)return {state:"stop"};
+        const reply=page?await session.visualPageTick(ref,"safe",stop,{observer,passive:true,watchPulse:p.page_events,tick:{revision:origin,step:{},phase:"verify",budget}}):
+          await session.monitorTick(ref,origin,"safe",observer,layout!,stop,true);
+        return live() && !stop.aborted?reply:{state:"stop"};
+      };
+      const result=await waitForVisual(p,source.png,origin,{grab,live,read:this.ink.read,
+        pulse:p.page_events?(ms,stop)=>session.waitPagePulse(ref,origin,ms,stop):undefined},cancel,undefined,start);
+      this.wakeStats?.(live() && !cancel.aborted && result.outcome==="observed",result.frames,result.slow_pauses,result.page_wakes);
+      if(!live() || cancel.aborted && result.outcome==="observed"){
+        const {text,signal:hit,noticed_ms,confirmed_ms,...counts}=result;
+        return {...counts,outcome:"cancelled",reason:session.desktopStopped?"human_stop: wait for the user to resume":"interrupted"};
+      }
+      return result;
+    }finally{
+      this.retireWindow(ref);this.needsRead.add(ref);
+      if(this.routes.get(ref)===job)this.routes.delete(ref);
+      if(this.recognizing===job)this.recognizing=undefined;
+    }
   }
 
   /** One sensor for one explicitly authorized view. Its frames never enter the

@@ -2326,12 +2326,24 @@ export class ComputerSession {
     });
   }
 
+  /** A bounded scheduling hint only: no pixels, content, input or frame token.
+   * The reserved page waits outside the shared session queue. The following
+   * passive sample still needs the complete host and worker checks. */
+  async waitPagePulse(ref:string,origin:string,ms:number,signal:AbortSignal):Promise<"event"|"during"|"quiet"|"lost"> {
+    const entry=this.entries.get(ref),cycle=this.inputCycle;
+    const allowed=()=>!signal.aborted && this.getMode()==="safe" && this.guardsDesktop && this.inputCycle===cycle &&
+      this.entries.get(ref)===entry && this.canReadPageFrame(ref) && !!this.desktopActivity?.active;
+    if(!entry?.web || !entry.disposable || !origin || !Number.isInteger(ms) || ms<1 || ms>500 || !allowed())return "lost";
+    const r=await entry.web.request<{pulse?:string}>("visualFrame",{origin,passive:true,pulse_ms:ms},signal,ms+1000);
+    return allowed() && (r?.pulse==="event" || r?.pulse==="during" || r?.pulse==="quiet")?r.pulse:"lost";
+  }
+
   /** Pure visual page decisions use the pixels displayed by page-image, never the DOM snapshot. The
    * worker validates the original frame chain and remaps only a fresh frame immediately before input. */
   visualPageTick<S extends {action?:WebAction}>(ref: string, mode: ComputerMode, signal: AbortSignal,
     task: {matcher:{sample(png:Buffer,tick:FlowTick<S>,id:string):ReturnType<PixelMatcher["sample"]>}; tick:FlowTick<S>; routed?:boolean; preview?:boolean}
       | {observer:Pick<RegionObserver,"sample">; tick:FlowTick<{}>;passive?:false}
-      | {observer:import("./visual-sense.ts").SenseSink; tick:FlowTick<{}>;passive:true}): Promise<FlowReply> {
+      | {observer:import("./visual-sense.ts").SenseSink; tick:FlowTick<{}>;passive:true;watchPulse?:boolean}): Promise<FlowReply> {
     const tick = task.tick, deadline = performance.now() + tick.budget;
     return this.queue<FlowReply>(async () => {
       const remaining = () => Math.max(1, Math.floor(deadline - performance.now()));
@@ -2346,7 +2358,8 @@ export class ComputerSession {
       const origin = tick.revision;
       const passive="observer" in task && task.passive;
       if(passive && (!entry.disposable || !await this.undisturbed(entry,this.inputCycle) || !allowed()))return {state:"stop"};
-      const shot = await entry.web.request<{ frame:PageFrame; png?:string; identicalTo?:string } | FlowReply>("visualFrame", { origin,...(passive?{passive:true}:{}) }, signal, remaining());
+      const shot = await entry.web.request<{ frame:PageFrame; png?:string; identicalTo?:string } | FlowReply>("visualFrame",
+        {origin,...(passive?{passive:true}:{}),...("watchPulse" in task && task.watchPulse?{watch_pulse:true}:{})},signal,remaining());
       if (!("frame" in shot)) return { state:"stop", reason:shot.reason ?? "No current browser frame." };
       if (!allowed() || !shot.frame?.id || shot.frame.id === origin) return { state:"stop", reason:"No fresh frame." };
       if (passive && (!allowed() || await this.current(ref)!==entry || !await this.undisturbed(entry,this.inputCycle) || !allowed()))return {state:"stop"};
