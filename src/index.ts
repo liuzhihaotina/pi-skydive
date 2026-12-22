@@ -86,6 +86,11 @@ export default async function computerUse(pi: ExtensionAPI): Promise<void> {
   let clearQuick:(()=>void)|undefined;
   if (provider.resources.fast) {
     const stats=registerComputerStats(pi);
+    // Count samples wholly inside a provider interval without looking at the request or response.
+    pi.on("before_provider_request",()=>{provider.resources.providerWaiting(true);});
+    pi.on("message_end",()=>{provider.resources.providerWaiting(false);});
+    pi.on("tool_execution_start",()=>{provider.resources.providerWaiting(false);});
+    pi.on("turn_end",()=>{provider.resources.providerWaiting(false);});
     clearQuick=registerQuickCommands(pi,provider.resources,getMode,humanStop,sample=>stats.quick(sample));
   }
   cancelWork = () => {clearQuick?.();return provider.resources.revokeInput();};

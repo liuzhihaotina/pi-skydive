@@ -14,7 +14,7 @@ Pi Skydive is an experimental Windows desktop and browser automation extension f
 
 ## What changed
 
-V1–V16 are development milestones, not upstream npm releases. Reading text or locating a control does not grant permission to click it. A `delivered` receipt confirms delivery, not that the application did what the user intended.
+V1–V17 are development milestones, not upstream npm releases. Reading text or locating a control does not grant permission to click it. A `delivered` receipt confirms delivery, not that the application did what the user intended.
 
 | Stage | Change | Results and limits |
 | --- | --- | --- |
@@ -34,6 +34,7 @@ V1–V16 are development milestones, not upstream npm releases. Reading text or 
 | V14 | Read up to 10 regions from one screenshot or open up to 6 pre-approved, read-only previews with [`computer_scan`](src/visual-scan.ts). | 24/24 records verified on English canvases and Chinese HTML in Chrome and Edge. No clicks in 10 pre-dispatch rejection cases; no replays in 16 interrupted cases. |
 | V15 | [Check scroll direction](src/scroll-motion.ts), [detect conflicting delivery evidence](src/action-capability.ts), and [stop pending input on desktop activity](src/desktop-takeover.ts). | 24/24 native wheel movements and 8/8 browser movements matched the fixture logs. The takeover check uses an OS timestamp, not a continuous hook. |
 | V16 | [Opt-in local commands](src/quick-commands.ts) handle exact navigation phrases before a model turn. [Browser checks](src/web-quick.ts) verify the target and result. | In a local Pi RPC comparison, 12 direct scrolls used 0 model requests. A normal question still reached the provider. |
+| V17 | [Watch a window during planning](src/visual-sense.ts) and reject an old action after any observed change, even if the image returns to the original. | A transient signal was followed by a click in 6/6 unguarded cases and 0/10 guarded cases. This optional check adds latency. |
 
 ## Benchmarks
 
@@ -68,6 +69,17 @@ Real Pi RPC and isolated browser windows, six warm trials per path per browser. 
 
 [RPC comparison and negative cases](test/live/quick.live.ts) · [Shortcut contract](docs/computer-resources.md#direct-user-shortcuts-windows-fast-trial)
 
+### V17: catching changes while the provider is responding
+
+Real Pi RPC, disposable browsers and a **scripted loopback provider**. After the initial read, a signal appeared for about 550 ms during a 1,650 ms provider pause. The same old click was proposed after the signal disappeared. Across 62 cases (including two interrupted test runs), 36 guarded negative cases produced **no clicks**: 34 refusals and 2 `unknown` results after pointer movement. The 10 guarded stable cases each produced one trusted click. The script returned only metadata, not screenshots. There were still 4 provider requests per case.
+
+| Stable page, n = 5 per path | Pause end to click, ordinary → guarded | RPC prompt to settlement, ordinary → guarded |
+| --- | ---: | ---: |
+| Chrome | 61 → 419 ms | 4,804 → 5,262 ms |
+| Edge | 64 → 440 ms | 4,956 → 5,426 ms |
+
+The first interval ends when the local server receives the page's trusted click report. The second includes opening and closing the browser and the artificial pause. Two hover tests initially stopped before moving: final samples took 261 and 260 ms against a 250 ms limit. Both later ran through the hover check on new fixtures. Use this guard for change-sensitive decisions, not every click. [RPC test](test/live/sense.live.ts) · [Contract and reproduction](docs/computer-resources.md#planning-time-monitor-windows-fast-trial)
+
 ### Three detail panels: model round trips vs. local execution
 
 All three strategies used V14 with real Pi RPC, Codemode, disposable Chrome and local OCR. **The model provider was scripted.** Each strategy ran three times in rotating order. All 9 tasks passed, with 27/27 trusted clicks and corresponding completion events independently verified.
@@ -101,7 +113,8 @@ pi.cmd --no-session --no-extensions -e builtin:tool-search -e builtin:codemode -
 - `PI_COMPUTER_USE_FAST=1` enables the experimental tools. Turning it off does not revert all underlying fixes. `/computer-stats` reports the last settled run, tool time and gaps between calls. Gaps may include scheduling, network delays, other tools and user pauses.
 - On an existing personal window, `computer_scan` can only read scoped regions with the required permission and claim. Automatic previews are limited to disposable pages opened by this session. Never batch sign-in, sending, payments, approvals or account changes. Check important OCR values against the image.
 - With one eligible session-opened window, type `/computer-quick on` in Pi, then send `scroll down`, `a little more`, `previous tab` or `zoom in` as separate messages. Use `/computer-quick off` to leave. This session-only mode is off by default, expires after 120 seconds of inactivity and does not control existing personal windows. Tab switching and temporary viewport magnification are for supported disposable browsers only.
-- Local validation passed `npm run typecheck`, **1,122 unit tests across 59 relevant files** and 4 live regression files. This is not the entire CI suite or proof of universal app support. Native Windows background point clicks may still return `unknown`; browser success does not resolve that limitation.
+- For a short planning pause, request `computer_read` with `views:["image","sense"]` or `views:["page-image","sense"]` on an eligible session-opened window. `computer_sense` returns events, not new input authority. A fresh read ends the monitor. Do not retry uncertain input.
+- Local validation passed `npm run typecheck`, **1,193 unit tests across 60 relevant files** and 5 live regression files. This is not the entire CI suite or proof of universal app support. Native Windows background point clicks may still return `unknown`; browser success does not resolve that limitation.
 
 ---
 

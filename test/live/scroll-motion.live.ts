@@ -14,8 +14,9 @@ import { HumanStop } from "../../src/human-stop.ts";
 import { computerAction } from "../../src/provider.ts";
 import { scrollPlan } from "../../src/computer-tools.ts";
 
+const sensing=process.env.LIVE_SENSE_NATIVE==="1";
 const shortcuts=process.env.LIVE_QUICK_NATIVE==="1";
-const enabled=process.platform==="win32" && process.env.LIVE_MACHINE==="local" && (process.env.LIVE_SCROLL_MOTION==="1" || shortcuts);
+const enabled=process.platform==="win32" && process.env.LIVE_MACHINE==="local" && (process.env.LIVE_SCROLL_MOTION==="1" || shortcuts || sensing);
 const quick=process.env.LIVE_MOTION_QUICK==="1";
 // The native wheel and its capture id must target only the test form. The
 // application writes its own signed displacement after painting the new list.
@@ -80,6 +81,29 @@ test.skipIf(!enabled)("SAFE: real posted wheel, cropped and full evidence, one d
     const opened=await r.perform(at("computer:machine/local"),cwd,JSON.stringify({action:"open",app:title}));
     expect(opened.details).toMatchObject({mode:"safe",status:"observed",target:{pid:child!.pid,window_id:hwnd}});expect(claimed).toBe(true);
     const win=at("computer:window/"+opened.details.window_ref),viewport=at(win.source+"/centre");
+    if(sensing){
+      let samples=0;
+      const companion=driver.companion.bind(driver);
+      driver.companion=()=>{
+        const peer=companion()!;const read=peer.call.bind(peer);
+        peer.call=async(name,args,signal)=>{
+          if(name!=="get_window_state" || args.pid!==child!.pid || args.window_id!==hwnd || args.include_accessibility_tree!==false){blocked=true;throw Error("Unscoped monitor");}
+          samples++;return read(name,args,signal);
+        };return peer;
+      };
+      child!.stdin!.write("normal\n");await sleep(110);
+      const image=await r.read(win,cwd,["image","sense"]);const id=image!.details.sense!.id;
+      expect(image!.details.sense!.state).toBe("watching");await sleep(420);
+      const prior=await r.sense({action:"status",id},cwd);expect(prior.stale).toBe(false);
+      tracking=true;
+      const done=await r.input(win,cwd,scrollPlan({window:win.source,x:380,y:240,delta_y:1,motion_only:true}));tracking=false;
+      await sleep(90);console.log("SENSE-WHEEL",JSON.stringify({samples,sends,events,prior,status:done.details.status,report:done.details.sense,motion:done.details.scroll_motion}));
+      expect(done.details.status).toBe("delivered");expect(done.details.scroll_motion?.verdict).toBe("matched");
+      expect(done.details.sense?.state).toBe("checked");expect(sends).toBe(1);expect(blocked).toBe(false);
+      expect(events).toEqual(["armed normal","wheel 1 66 -120"]);
+      await expect(r.input(win,cwd,scrollPlan({window:win.source,delta_y:1,motion_only:true}))).rejects.toThrow(/retired/);
+      return;
+    }
     if(shortcuts){
       await r.endDesktopActivity("local");await r.finishTurn(false);
       const start=performance.now();const bound=await r.bindQuick(cwd,undefined,undefined,AbortSignal.timeout(5000));

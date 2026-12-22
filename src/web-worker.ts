@@ -1,7 +1,7 @@
 // Windows Node worker: one visible Playwright browser with a disposable profile, the agent's persistent one, or a
 // running Chrome/Edge it attached to. EOF closes an owned browser (deleting a disposable profile) or detaches.
 import readline from "node:readline";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { createServer } from "node:net";
 import { createRequire } from "node:module";
@@ -49,7 +49,10 @@ const tabs: Tab[] = [];
 /** The tab every page operation targets. Only open, new_tab and switch_tab change it; popups never take it implicitly. */
 let active: Tab | undefined;
 /** Only the latest viewport capture of this browser can ground a click. */
-interface FrameBinding { frame: PageFrame; tab: Tab; geometry: FrameGeometry[]; revision?: string; origin: string; capturedAt: number; spent?: boolean }
+interface FrameBinding { frame: PageFrame; tab: Tab; geometry: FrameGeometry[]; revision?: string; origin: string; capturedAt: number; spent?: boolean;
+  originalPng?: Buffer; probe?: {id:string;started:number;equal:boolean} }
+// Fingerprint only the local viewport PNG, before any display scaling. No pixels in the proof.
+const pngFingerprint=(png:Buffer)=>createHash("sha256").update(png).digest();
 let pageFrame: FrameBinding | undefined;
 const frameTrackerKey = `pi-page-frame-${randomUUID()}`;
 /** Tab and dialog events since the last snapshot, oldest first. */
@@ -589,7 +592,7 @@ function snapshotAfterAction(evaluation?: WebEvaluation) {
   return snapshot({}, evaluation).catch(throwPageActionUncertain);
 }
 
-async function act(action: WebAction & { frameId?: string; wheelRevision?:string }) {
+async function act(action: WebAction & { frameId?: string; wheelRevision?:string; senseProof?:string }) {
   if (action.wheelRevision !== undefined) {
     pageFrame=undefined;
     const tab=current(), [move,wheel]=action.events??[];
@@ -911,10 +914,10 @@ async function plainShot(page: Page, element?: Locator): Promise<{ png: Buffer; 
 interface FrameGeometry extends PageGeometry { zoom: number; visualX: number; visualY: number; revision: number; documentTime: number }
 
 /** A scroll/resize revision also catches nested scroll areas and a change that returns to its original geometry. */
-function readFrameGeometry(page: Page): Promise<FrameGeometry[]> {
-  return Promise.all(page.frames().map(frame => frame.evaluate(key => {
+function readFrameGeometry(page: Page, bindSurface=false): Promise<FrameGeometry[]> {
+  return Promise.all(page.frames().map(frame => frame.evaluate(({key,bind}) => {
     const slot = Symbol.for(key);
-    const slots = window as unknown as Record<symbol, { revision: number } | undefined>;
+    const slots = window as unknown as Record<symbol, { revision: number; surface?:WeakSet<Element> } | undefined>;
     const visual = visualViewport;
     let tracker = slots[slot];
     if (!tracker) {
@@ -930,9 +933,15 @@ function readFrameGeometry(page: Page): Promise<FrameGeometry[]> {
       visual?.addEventListener("resize", state.changed);
       tracker = slots[slot] = state;
     }
+    // A pixel-identical replacement canvas is still a different input target.
+    // Keep only a weak identity, never a DOM reference outside the document.
+    if(bind){
+      const surfaces=document.querySelectorAll("canvas");
+      tracker.surface=new WeakSet(surfaces.length===1?[surfaces[0]]:[]);
+    }
     return { dpr: devicePixelRatio, scrollX, scrollY, innerWidth, innerHeight, zoom: visual?.scale ?? 1,
       visualX: visual?.offsetLeft ?? 0, visualY: visual?.offsetTop ?? 0, revision: tracker.revision, documentTime: performance.timeOrigin };
-  }, frameTrackerKey)));
+  }, {key:frameTrackerKey,bind:bindSurface && frame===page.mainFrame()})));
 }
 
 // Safety metadata only. Neither selectors nor DOM text decide a visual action.
@@ -956,12 +965,12 @@ async function verifiedPageDraft(args: PageDraft, signal: AbortSignal): Promise<
     reason: "A dialog interrupted the page operation. Never replay." };
 }
 
-async function capturePageFrame() {
+async function capturePageFrame({senseCapable=false}:{senseCapable?:boolean}={}) {
   pageFrame = undefined;
   const flow = flowRevision();
   const tab = current(), page = idle(tab);
   const revision = tab.frameRevision;
-  const before = await readFrameGeometry(page);
+  const before = await readFrameGeometry(page,!!flow && senseCapable);
   // A plain device-pixel screenshot avoids the visible flash from Playwright's CSS-scale or clipped captures.
   const png = await page.screenshot({ timeout: 10_000 });
   const capturedAt = performance.now();
@@ -973,12 +982,23 @@ async function capturePageFrame() {
     throw Error("Could not establish a stable browser viewport. Read the window with page-image again.");
   const frame = { id: randomUUID(), ...pageImageSize(raw) };
   const revisionForFlow = flow && flow === flowRevision() ? flow : undefined;
-  pageFrame = { frame, tab, geometry: before, origin:frame.id, revision:revisionForFlow, capturedAt };
+  pageFrame = { frame, tab, geometry: before, origin:frame.id, revision:revisionForFlow, capturedAt,
+    ...(senseCapable && revisionForFlow && png.length<=16*1024*1024?{originalPng:pngFingerprint(png)}:{}) };
   return { frame, png: png.toString("base64"), url: page.url(), title: tab.title, visual: !!revisionForFlow };
 }
 
+async function bareCanvas(tab:Tab,point:{x:number;y:number},original=false) {
+  return await untilDialog(tab,tab.page.evaluate(({x,y,key})=>{
+    const targets=document.querySelectorAll("canvas");
+    const slots=window as unknown as Record<symbol,{surface?:WeakSet<Element>}|undefined>;
+    return targets.length===1 && document.elementFromPoint(x,y)===targets[0] &&
+      (!key || (slots[Symbol.for(key)]?.surface?.has(targets[0])===true && !targets[0].closest('form,label,a,[inert],[aria-disabled="true"]'))) &&
+      !document.querySelector('button,input,textarea,select,a[href],iframe,object,embed,[role],[contenteditable],[tabindex]');
+  },{...point,key:original?frameTrackerKey:""}))===true;
+}
+
 /** Check the exact capture immediately before any mouse or keyboard input, on the browser worker. */
-async function clickPageFrame(action: WebAction & { frameId?: string }, visual?: AbortSignal, relocated = false, routed = false, preview = false) {
+async function clickPageFrame(action: WebAction & { frameId?: string; senseProof?:string }, visual?: AbortSignal, relocated = false, routed = false, preview = false, senseSignal?:AbortSignal) {
   const frame = pageFrame, tab = active;
   const stale = () => Error('This page-image frame is no longer current for this browser tab. Read the window with page-image again. Nothing was sent.');
   if (!frame || frame.spent || frame.frame.id !== action.frameId || !tab || frame.tab !== tab) throw stale();
@@ -993,12 +1013,35 @@ async function clickPageFrame(action: WebAction & { frameId?: string }, visual?:
     if (pageFrame === frame) pageFrame = undefined;
     throw stale();
   }
+  if (frame.probe || action.senseProof || senseSignal) {
+    // A background capture never replaces the original grant. Only the matching
+    // final comparison can narrow it, once, to a plain click on an isolated canvas.
+    const live=()=>!!senseSignal && !senseSignal.aborted && active===tab && pageFrame===frame && !tab.dialog &&
+      !!frame.revision && frame.revision===flowRevision() && page.frames().length===1;
+    if (!live() || !frame.originalPng || !frame.probe?.equal || frame.probe.id!==action.senseProof || visual || action.events?.length!==3 ||
+        action.events[0]!==move || move.steps!==undefined || action.events[1].type!=="button_down" || action.events[2].type!=="button_up" ||
+        action.events.some(e=>e.at_ms!==0 || (e.button && e.button!=="left") || (e.click_count && e.click_count!==1)) ||
+        await pageBlocked(tab) || !await bareCanvas(tab,point,true) || !live())throw stale();
+    const age=performance.now()-frame.probe.started;
+    if(age>=250)throw Error(`The final comparison expired before dispatch (${Math.floor(age)} ms). Nothing was sent.`);
+    frame.spent=true;
+    try {
+      // Moving can expose a menu or repaint the canvas. Recheck *after* hover,
+      // before pressing. A failed check now is an uncertain partial dispatch.
+      if(await untilDialog(tab,page.mouse.move(point.x,point.y))==="dialog" || !live())throw stale();
+      const started=performance.now();
+      const png=await untilDialog(tab,page.screenshot({timeout:1000}));
+      if(png==="dialog" || !live() || !frame.originalPng.equals(pngFingerprint(png)) ||
+         JSON.stringify(await readFrameGeometry(page))!==JSON.stringify(frame.geometry) ||
+         await pageBlocked(tab) || !await bareCanvas(tab,point,true) || !live() || performance.now()-started>=250)throw stale();
+      pageFrame=undefined;
+      if(await untilDialog(tab,play(page,action.events.slice(1),5000))==="dialog")throw stale();
+      return await snapshot({});
+    } catch {throwPageActionUncertain(Error("Guarded pointer input started, then interrupted or changed. Do not replay."));}
+    finally{if(pageFrame===frame)pageFrame=undefined;}
+  }
   if (visual) {
-    if (routed && await untilDialog(tab,page.evaluate(({x,y})=>{
-      const targets=document.querySelectorAll("canvas");
-      return targets.length===1 && document.elementFromPoint(x,y)===targets[0] &&
-        !document.querySelector('button,input,textarea,select,a[href],iframe,object,embed,[role],[contenteditable],[tabindex]');
-    },point))!==true) return {state:"stop",reason:"Routed canvas is no longer alone or unobscured."};
+    if (routed && !await bareCanvas(tab,point)) return {state:"stop",reason:"Routed canvas is no longer alone or unobscured."};
     // A matching image is not sufficient: an invisible link or form could intercept the click.
     // Safety veto only. No page text, selector-derived coordinates or scripted input.
     if (preview && (!relocated || page.frames().length!==1 || await pageBlocked(tab) || await untilDialog(tab,page.evaluate(({x,y})=>{
@@ -1031,11 +1074,33 @@ async function clickPageFrame(action: WebAction & { frameId?: string }, visual?:
 
 /** Each visual tick inherits the original page frame's tab, document and exact scroll/zoom geometry.
  * Only the most recent fresh frame may be clicked, once. No locator, page history or snapshot read. */
-async function visualFrame(args: { origin:string; frameId?:string; point?:{ x:number; y:number }; relocated?:boolean; routed?:boolean; preview?:boolean }, signal: AbortSignal) {
+async function visualFrame(args: { origin:string; frameId?:string; point?:{ x:number; y:number }; relocated?:boolean; routed?:boolean; preview?:boolean; passive?:boolean }, signal: AbortSignal) {
   const prior = pageFrame;
   const stop = () => ({ state:"stop", reason:"The page, viewport or visual frame changed." });
   if (!prior?.revision || prior.origin !== args.origin || prior.tab !== active || signal.aborted ||
       prior.revision !== flowRevision() || await pageBlocked(prior.tab) || signal.aborted) return stop();
+  if(args.passive){
+    if(args.point || args.frameId || prior.spent || prior.frame.id!==args.origin || !prior.originalPng)return stop();
+    const tab=prior.tab,view=JSON.stringify(prior.geometry);
+    const live=()=>pageFrame===prior && !signal.aborted && active===tab && prior.revision===flowRevision();
+    const same=async()=>{
+      if(!live())return false;
+      const [geometry,blocked]=await Promise.all([readFrameGeometry(tab.page),pageBlocked(tab)]);
+      return live() && !blocked && JSON.stringify(geometry)===view;
+    };
+    if(!await same())return stop();
+    // Date freshness from the start of screenshot acquisition, never from PNG
+    // arrival. The host also enforces 250 ms on its full final sample round trip.
+    const started=performance.now();
+    const png=await tab.page.screenshot({timeout:3000});
+    const size={width:png.readUInt32BE(16),height:png.readUInt32BE(20)};
+    if(png.length>16*1024*1024 || !matchesViewport(size,prior.geometry[0]) || !await same() || pageFrame!==prior || signal.aborted ||
+       prior.revision!==flowRevision() || active!==tab)return stop();
+    const id=randomUUID(),equal=prior.originalPng.equals(pngFingerprint(png));
+    prior.probe={id,started,equal};
+    return {frame:{id,...pageImageSize(size)},...(equal?{identicalTo:prior.frame.id}:{png:png.toString("base64")})};
+  }
+  if(prior.probe)return stop();
   if (args.point) {
     if (!args.frameId || prior.frame.id !== args.frameId || prior.spent || args.frameId === args.origin) return stop();
     return clickPageFrame({ action:"timeline", frameId:args.frameId, events:[
@@ -1151,13 +1216,14 @@ input.on("line", line => {
   let request: { id: number; op: string; args: never; cancelFlow?: number };
   try { request = JSON.parse(line); } catch { process.stdout.write(JSON.stringify({ error: { message: "Invalid worker request." } }) + "\n"); return; }
   if (request?.cancelFlow !== undefined) { flowStops.get(request.cancelFlow)?.abort(); return; }
-  const controller = request?.op === "flow" || request?.op === "visualFrame" || request?.op === "draft" || request?.op === "quick" ? new AbortController() : undefined;
+  const controller = request?.op === "flow" || request?.op === "visualFrame" || request?.op === "draft" || request?.op === "quick" || request?.op === "senseClick" ? new AbortController() : undefined;
   if (controller) flowStops.set(request.id, controller);
   operationsTail = operationsTail.then(async () => {
     let id: number | undefined;
     try {
       id = request.id;
       const operation = controller ? (args: never) => request.op === "quick" ? (pageFrame=undefined,quickPages.run(args,controller.signal))
+        : request.op === "senseClick" ? clickPageFrame(args,undefined,false,false,false,controller.signal)
         : request.op === "draft" ? verifiedPageDraft(args, controller.signal)
         : request.op === "visualFrame" ? visualFrame(args, controller.signal) : flow(args, controller.signal)
         : Object.hasOwn(operations, request.op) ? operations[request.op] : undefined;

@@ -92,6 +92,8 @@ export function presentComputerResult(result: ComputerResult, full = false, comp
   if (d.window_ref) lines.push(`Window: ${computerSource("window", d.window_ref)}`);
   if (d.mode === "yolo" && d.popup_hint) lines.push(`At capture: a separate ${d.popup_hint === "open_with" ? "Windows Open With picker" : "dialog"} may be in front, outside this window image. Stop app input; use computer_popup inspect. Not proof of ownership.`);
   if (d.action_attempts?.length) lines.push(`action_attempts: ${JSON.stringify(d.action_attempts)}`);
+  if(d.sense)lines.push(`Sense ${d.sense.state}: ${d.sense.id}; ${d.sense.frames} samples, ${d.sense.provider_frames} during provider intervals, `+
+    `${d.sense.latest} events. ${d.sense.stale?"Plan invalid; read again.":"Comparison only."} ${JSON.stringify(d.sense.events)}`);
   if (d.scroll_motion) {
     const m=d.scroll_motion;
     lines.push(`Scroll motion: ${m.verdict}; requested ${m.direction}, ${m.space} image`+
@@ -255,7 +257,8 @@ export function presentComputerResult(result: ComputerResult, full = false, comp
     else if (s.reason && s.observation_id) lines.push(s.reason);
   }
   if (d.selected_frames) lines.push(`Selected frames: ${d.selected_frames.map(frame => frame.index).join(", ")}; readonly, input=none`);
-  lines.push(d.successor?.observation_id ? "Refs in this change list are current for the next input; Read the window for its full state."
+  lines.push(d.sense ? "Sense evidence never grants input. Re-read on any change. Only a separately authorized unchanged frame-bound plain canvas click or native motion-only wheel can be checked once."
+    : d.successor?.observation_id ? "Refs in this change list are current for the next input; Read the window for its full state."
     : d.verification ? (d.verification.verdict === "satisfied" ? "Conditions held; refs of this sample are current for input." : "Not verified: neither proof of success nor of failure beyond the listed verdicts. Never replay uncertain input blindly.")
     : d.dom ? "Act on the window with the computer_* input tools, a ref such as e2 as target. Read element:crop|highlight,<ref> or image for page pixels. Refs belong to the latest snapshot."
     : d.window_state_id ? "This Read only looks; computer_window changes the window's state."
@@ -369,6 +372,7 @@ export interface ComputerReceipt {
   input_consumed: boolean;
   application_effect: "unverified";
   scroll_motion?: ComputerResult["details"]["scroll_motion"];
+  sense?: ComputerResult["details"]["sense"];
   reason: string | null;
   code: string | null;
   /** Page state after a browser action. */
@@ -420,6 +424,7 @@ export function computerReceipt(source: string, action: string | null, outcome: 
       elapsed_ms: d.verification.elapsed_ms, ...(d.verification.reason ? { reason: d.verification.reason } : {}), conditions: d.verification.conditions } } : {}),
     ...(d.action_attempts?.length ? { action_attempts: d.action_attempts } : {}),
     ...(d.scroll_motion ? { scroll_motion:d.scroll_motion } : {}),
+    ...(d.sense ? { sense:d.sense } : {}),
     ...(Array.isArray(sequence.steps) ? { steps: (sequence.steps as Record<string, unknown>[]).map(step => ({ index: step.index as number, action: step.action, status: step.status })) } : {}),
     ...(d.successor?.diff ? { changes: d.successor.diff } : {}),
     text: outcome.text,

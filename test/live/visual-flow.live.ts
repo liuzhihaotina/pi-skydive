@@ -13,7 +13,8 @@ import { findBundledRuntime } from "../../src/native-runtime.ts";
 import { HumanStop } from "../../src/human-stop.ts";
 import { decodeFrame } from "../../src/pixel-diff.ts";
 
-const enabled = process.platform === "win32" && process.env.LIVE_MACHINE === "local" && process.env.LIVE_VISUAL_FLOW === "1";
+const sensing=process.env.LIVE_SENSE_NATIVE==="1";
+const enabled = process.platform === "win32" && process.env.LIVE_MACHINE === "local" && (process.env.LIVE_VISUAL_FLOW === "1" || sensing);
 const anchor = {x:24,y:24,width:46,height:30};
 const when = {x:100,y:120,width:60,height:40,match:"#32CD32"};
 const result = {x:320,y:120,width:60,height:40,match:"#1E90FF"};
@@ -26,9 +27,10 @@ test.skipIf(!enabled)("local SAFE visual flow on a color chart with independent 
   const cwd = await mkdtemp(resolve(".tmp/visual-test-")), exe = join(cwd, "VisualWindow.exe");
   const title = `Chart ${Date.now()}`, human = new HumanStop();
   const driver = new McpDriver({command:bundled.command,bundled,runtime:"windows-desktop",escapeStop:true},undefined,undefined,human,()=>"Local color chart");
+  if(sensing)driver.enableTakeover();
   const s = new ComputerSession(driver, mode);
   const r = new ComputerResources(async()=>s,()=>s.close(),undefined,undefined,mode,true);
-  const off = human.onStop(()=>{ void r.cancelFlows(); });
+  const off = human.onStop(()=>{ void r.revokeInput(); });
   let child: ChildProcess | undefined, hwnd=0, claimed=false, watching=false, shots=0, walks=0, latest:unknown, blocked=false;
   const events:string[]=[], times:number[]=[], sent:string[]=[];
   const real = driver.call.bind(driver);
@@ -72,7 +74,7 @@ test.skipIf(!enabled)("local SAFE visual flow on a color chart with independent 
     const opened=await r.perform(at("computer:machine/local"),cwd,JSON.stringify({action:"open",app:title}));
     expect(opened.details).toMatchObject({status:"observed",mode:"safe",target:{pid:child!.pid,window_id:hwnd}});expect(claimed).toBe(true);
     const ref=opened.details.window_ref!,win=at(`computer:window/${ref}`);
-    if (process.env.LIVE_MONITOR === "1") {
+    if (process.env.LIVE_MONITOR === "1" || sensing) {
       let captures = 0;
       const companion = driver.companion.bind(driver);
       driver.companion = () => {
@@ -86,6 +88,76 @@ test.skipIf(!enabled)("local SAFE visual flow on a color chart with independent 
         };
         return peer;
       };
+      if(sensing) {
+        const area={x:100,y:120,width:60,height:40};
+        const grey=async()=>{
+          // Start grey: the previous green cue turning off is itself a transition.
+          events.length=times.length=0;child!.stdin!.write("timeout\n");
+          for(let i=0;i<100 && !events.length;i++)await sleep(10);
+          expect(events).toEqual(["armed"]);await sleep(120);
+          events.length=times.length=0;
+        };
+        if(process.env.LIVE_SENSE_FULL==="1") {
+          const point=async()=>{
+            const f=await decodeFrame(s.windowFrame(ref)!.png);
+            const i=(140*f.width+130)*4;return f.data.subarray(i,i+3).toString("hex");
+          };
+          // Same chart, same caller pause and patch. Baseline only looks before/after.
+          // CPU/RSS are for this Vitest process, not the native peer or compositor.
+          const order=["single","v7","v17"];
+          for(let round=-1;round<4;round++)for(const kind of round<0?["v17"]:[...order.slice(round%3),...order.slice(0,round%3)]){
+            await grey();const initial=(await r.read(win,cwd,["image"]))!;
+            const observation=r.shorten(`computer:observation/${initial.details.observation_id}`);
+            expect(await point()).toBe("696969");
+            const before=performance.now();
+            const setup={action:"start",observation,interval_ms:60,timeout_ms:6000};
+            const v7=kind==="v7"?await r.flow({...setup,observe:{regions:[area],until:"cancel"}},cwd):undefined;
+            const v17=kind==="v17"?await r.sense({...setup,regions:[area]},cwd):undefined;
+            const begin=performance.now(),cpu=process.cpuUsage(),rss=process.memoryUsage.rss();let peak=rss;
+            const poll=setInterval(()=>{peak=Math.max(peak,process.memoryUsage.rss());},50);
+            child!.stdin!.write("blink\n");
+            try{await sleep(1450);}finally{clearInterval(poll);}
+            const cost=process.cpuUsage(cpu),pause=performance.now()-begin;
+            const history=v7?(await r.flow({action:"status",id:v7.id},cwd)).timeline:v17?await r.sense({action:"status",id:v17.id},cwd):undefined;
+            const first=v7?.timeline?.first_frame_ms??v17?.first_ms??0;
+            const transitions=history?.events.filter(e=>e.kind==="changed" || e.kind==="returned").map(e=>({kind:e.kind,ms:e.ms-first}))??[];
+            const stale=v17?(await r.sense({action:"status",id:v17.id},cwd)).stale:undefined;
+            if(v7)await r.flow({action:"cancel",id:v7.id},cwd);
+            if(v17)await r.sense({action:"stop",id:v17.id},cwd);
+            await r.read(win,cwd,["image"]);const after=await point();
+            console.log("SENSE-AB",JSON.stringify({round,kind,armMs:Math.round(begin-before),pauseMs:Math.round(pause),
+              cpuMs:(cost.user+cost.system)/1000,rss,peak,frames:history?.frames??0,times,transitions,after,stale}));
+            expect(after).toBe("696969");expect(events).toEqual(["armed","ready","returned"]);expect(sent).toEqual([]);
+            expect(transitions.map(t=>t.kind)).toEqual(kind==="single"?[]:["changed","returned"]);
+            if(v17)expect(stale).toBe(true);
+          }
+        }
+        for(const kind of ["blink","load","popup"]){
+          await grey();
+          const start=captures,original=(await r.read(win,cwd,["image"]))!;
+          const source=r.shorten(`computer:observation/${original.details.observation_id}`);
+          const armed=await r.sense({action:"start",observation:source,regions:[area],interval_ms:60,timeout_ms:6000,
+            ...(kind==="load"?{ready:{...area,color:"#32CD32"}}:{})},cwd);
+          expect(armed.state).toBe("watching");expect(armed.frames).toBeGreaterThan(0);
+          child!.stdin!.write(kind+"\n");
+          if(kind==="blink")await sleep(1600);
+          const report=await r.sense({action:kind==="blink"?"status":"wait",id:armed.id},cwd);
+          console.log("SENSE-WIN",JSON.stringify({kind,captures:captures-start,report,events,times,sent,walks}));
+          expect(report.stale).toBe(true);expect(sent).toEqual([]);expect(blocked).toBe(false);expect(human.stopped).toBe(false);
+          if(kind==="blink") {
+            expect(events).toEqual(["armed","ready","returned"]);
+            expect(report.events.map(e=>e.kind)).toEqual(["changed","settled","returned","settled"]);
+            expect((await r.sense({action:"status",id:armed.id,after:2},cwd)).events.map(e=>e.seq)).toEqual([3,4]);
+          }else if(kind==="load") {
+            expect(report.ready_now).toBe(true);expect(report.events.some(e=>e.kind==="cue")).toBe(true);
+          }else expect(report.state).toBe("source-changed");
+          const rejected=await r.input(win,cwd,{label:"scroll",native:{action:"scroll",unit:"wheel_detents",delta_y:1},web:"none",motionOnly:true});
+          expect(rejected.details.status).toBe("refused");expect(rejected.details.action_attempts).toBeUndefined();
+          expect(r.grantsAuthority(r.address(source))).toBe(false);expect(sent).toEqual([]);expect(blocked).toBe(false);
+          const count=captures;await sleep(140);expect(captures).toBe(count);
+        }
+        return;
+      }
       const original = (await r.read(win,cwd,["image"]))!;
       const observation = r.shorten(`computer:observation/${original.details.observation_id}`);
       const job = await r.flow({action:"start",observation,timeout_ms:12000,

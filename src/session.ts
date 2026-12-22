@@ -225,6 +225,7 @@ export interface ComputerResult {
     action_attempts?: ActionAttempt[];
     /** Motion evidence never upgrades native input delivery to business verification. */
     scroll_motion?: import("./scroll-motion.ts").ScrollMotion;
+    sense?: import("./visual-sense.ts").SenseReport;
     agent_image?: Record<string, unknown>;
     page_frame?: PageFrame;
     highlight?: HighlightResult;
@@ -268,7 +269,7 @@ export interface VisualRegion { kind: "icon" | "text"; x: number; y: number; wid
 
 interface Observation { texts?: Map<string, string>; id: string; tokens: Set<string>; width?: number; height?: number; captureId?: string; bounds?: ScreenRect; frames: Map<string, ScreenRect>; ui?: UiResource; rawImage?: Content; source?: ObservationSource; settings: CuaVisionSettings; actionMark?: GuideMark; mapping?: DetailContext["windowMapping"];
   /** Kept after pixel-only input: coordinates stay valid until a freshness check finds a changed size or state; UI tokens and the native capture are spent. */
-  pixelsOnly?: boolean }
+  pixelsOnly?: boolean; senseUntil?:number }
 interface WindowState { id: string; nativeId: string; kind: "restore" | "management" }
 /** The unannotated pixels of a window's latest capture with pixels, kept as the baseline of its next pixel comparison. */
 export interface WindowFrame { observation_id: string; png: Buffer; size: { maxLongEdge: number; scale: number } }
@@ -1818,7 +1819,7 @@ export class ComputerSession {
       const entry = await this.webEntry(ref, signal);
       if (!("ref" in entry)) return entry;
       try {
-        const { frame, png, url, title, visual } = await entry.web!.request<{ frame: PageFrame; png: string; url: string; title: string; visual?: boolean }>("capturePageFrame", {}, signal);
+        const { frame, png, url, title, visual } = await entry.web!.request<{ frame: PageFrame; png: string; url: string; title: string; visual?: boolean }>("capturePageFrame", this.guardsDesktop && entry.owned && entry.disposable ? {senseCapable:true} : {}, signal);
         const bytes = await pageFramePng(Buffer.from(png, "base64"), frame);
         const image: Content = { type: "image", data: bytes.toString("base64"), mimeType: "image/png" };
         await this.activity(entry, { kind: "inspect" }, signal, image);
@@ -1878,26 +1879,27 @@ export class ComputerSession {
    * dialogs, files and page code. Refs in a target resolve against the page's latest snapshot. The result carries
    * the page's next snapshot as a new observation.
    */
-  actPage(ref: string, action: WebAction, signal?: AbortSignal, frameId?: string): Promise<ComputerResult> {
+  actPage(ref: string, action: WebAction, signal?: AbortSignal, frameId?: string, senseProof?:string): Promise<ComputerResult> {
     const cycle=this.inputCycle;
     return this.queue(async () => {
       const entry = await this.webEntry(ref, signal);
       if (!("ref" in entry)) return entry;
       if (!this.allowed(entry)) return this.denied(ref);
       return this.dispatchPageAction(entry, action, signal, frameId,
-        `Playwright performed ${frameId ? "a page-image click" : action.action}. Check the fresh snapshot below for the page's response.`,cycle);
+        senseProof?"Guarded page-image click delivered. Read again to check the result.":
+          `Playwright performed ${frameId ? "a page-image click" : action.action}. Check the fresh snapshot below for the page's response.`,cycle,undefined,senseProof);
     });
   }
 
   private async dispatchPageAction(entry: WindowEntry, action: WebAction, signal: AbortSignal | undefined, frameId: string | undefined,
-    message: string, cycle:number, wheelRevision?:string): Promise<ComputerResult> {
+    message: string, cycle:number, wheelRevision?:string,senseProof?:string): Promise<ComputerResult> {
     if(!await this.undisturbed(entry,cycle) || signal?.aborted)return this.result("refused","Desktop activity, authorization or input generation changed. Stop; nothing dispatched.");
     entry.dom = undefined; entry.windowState = undefined; entry.observation = undefined; entry.detail = undefined;
     const label = frameId ? "click" : presentationAction(action), typedText = presentationDetail(action);
     const evidence = (outcome: ActionAttempt["outcome"]) => ({ action_attempts: [browserAttempt(action, frameId, outcome)] });
     let workerReplied = false;
     try {
-      const command=wheelRevision ? { ...action, wheelRevision } : frameId ? { ...action,frameId } : action;
+      const command=wheelRevision ? { ...action, wheelRevision } : frameId ? { ...action,frameId,...(senseProof?{senseProof}:{}) } : action;
       const page = await entry.web!.page("act", command, signal);
       workerReplied = true;
       if (!await this.undisturbed(entry,cycle) || signal?.aborted) return this.result("unknown", "Interrupted after page input; no replay.",undefined,evidence("unknown"));
@@ -2137,8 +2139,8 @@ export class ComputerSession {
 
   /** A read-only monitor uses the companion driver, never an input capture, recording or UI walk.
    * Short identity checks share the session queue; image acquisition and processing do not. */
-  async monitorTick(ref: string, first: string | undefined, mode: ComputerMode, observer: RegionObserver,
-    layout: ReturnType<typeof captureLayout>, signal: AbortSignal): Promise<FlowReply> {
+  async monitorTick(ref: string, first: string | undefined, mode: ComputerMode, observer: Pick<RegionObserver,"sample">,
+    layout: ReturnType<typeof captureLayout>, signal: AbortSignal, passive=false): Promise<FlowReply> {
     const entry = this.entries.get(ref);
     const stop: FlowReply = { state:"stop", reason:"Window, layout or monitor permission changed." };
     const allowed = () => !signal.aborted && mode === this.getMode() && this.entries.get(ref) === entry && this.canFlowNative(ref, true);
@@ -2146,6 +2148,7 @@ export class ComputerSession {
     const guard = (initial?: string) => this.queue<boolean>(async () => {
       if (!allowed() || entry.observation?.id !== initial || entry.dom || entry.observation?.pixelsOnly ||
           !await this.driver.flowWindowReady?.(entry.target, entry.identity) || !allowed()) return false;
+      if(passive)return !!initial && await this.undisturbed(entry,this.inputCycle) && allowed();
       if (initial !== undefined) {
         entry.observation = undefined; entry.frame = undefined; entry.detail = undefined; entry.windowState = undefined;
       }
@@ -2159,11 +2162,20 @@ export class ComputerSession {
     const state = native.structuredContent, images = native.content.filter(c => c.type === "image");
     if (!allowed() || driver.inputStopped || native.isError || !state || state.screenshot_error || state.status === "refused" ||
         state.effect === "refused" || typeof state.capture_id !== "string" || !state.capture_id || images.length !== 1 ||
-        images[0].mimeType !== "image/png" || images[0].data.length > 16*1024*1024 || !await guard() || !allowed()) return stop;
+        images[0].mimeType !== "image/png" || images[0].data.length > 16*1024*1024 || !await guard(passive?first:undefined) || !allowed()) return stop;
     try { if (!isDeepStrictEqual(layout, captureLayout(state, entry.target, layout.cap))) return stop; }
     catch { return stop; }
     const reply = await observer.sample(Buffer.from(images[0].data,"base64"), "companion:" + state.capture_id);
     return allowed() ? reply : stop;
+  }
+
+  /** Narrow an existing, unspent native observation, never install a monitor capture. */
+  restrictSensedWheel(ref:string,id:string,deadline:number,point?:{x:number;y:number}) {
+    const observed=this.entries.get(ref)?.observation;
+    if(!observed || observed.id!==id || observed.pixelsOnly || !observed.captureId || !observed.width || !observed.height ||
+        !this.canFlowNative(ref,true) || performance.now()>=deadline || (point &&
+        !(point.x>=0 && point.x<observed.width && point.y>=0 && point.y<observed.height)))return false;
+    observed.senseUntil=deadline;return true;
   }
 
   /** One queue slot per sample and guarded dispatch. Private captures never authorize later calls. */
@@ -2222,7 +2234,8 @@ export class ComputerSession {
    * worker validates the original frame chain and remaps only a fresh frame immediately before input. */
   visualPageTick<S extends {action?:WebAction}>(ref: string, mode: ComputerMode, signal: AbortSignal,
     task: {matcher:{sample(png:Buffer,tick:FlowTick<S>,id:string):ReturnType<PixelMatcher["sample"]>}; tick:FlowTick<S>; routed?:boolean; preview?:boolean}
-      | {observer:RegionObserver; tick:FlowTick<{}>}): Promise<FlowReply> {
+      | {observer:Pick<RegionObserver,"sample">; tick:FlowTick<{}>;passive?:false}
+      | {observer:import("./visual-sense.ts").SenseSink; tick:FlowTick<{}>;passive:true}): Promise<FlowReply> {
     const tick = task.tick, deadline = performance.now() + tick.budget;
     return this.queue<FlowReply>(async () => {
       const remaining = () => Math.max(1, Math.floor(deadline - performance.now()));
@@ -2235,10 +2248,19 @@ export class ComputerSession {
       if (!allowed()) return { state:"stop", reason:"Visual flow interrupted." };
       entry.dom = undefined; entry.observation = undefined; entry.detail = undefined; entry.windowState = undefined;
       const origin = tick.revision;
-      const shot = await entry.web.request<{ frame:PageFrame; png:string } | FlowReply>("visualFrame", { origin }, signal, remaining());
+      const passive="observer" in task && task.passive;
+      if(passive && (!entry.disposable || !await this.undisturbed(entry,this.inputCycle) || !allowed()))return {state:"stop"};
+      const shot = await entry.web.request<{ frame:PageFrame; png?:string; identicalTo?:string } | FlowReply>("visualFrame", { origin,...(passive?{passive:true}:{}) }, signal, remaining());
       if (!("frame" in shot)) return { state:"stop", reason:shot.reason ?? "No current browser frame." };
       if (!allowed() || !shot.frame?.id || shot.frame.id === origin) return { state:"stop", reason:"No fresh frame." };
+      if (passive && (!allowed() || await this.current(ref)!==entry || !await this.undisturbed(entry,this.inputCycle) || !allowed()))return {state:"stop"};
+      if (shot.identicalTo!==undefined) {
+        if(!passive || !origin || shot.identicalTo!==origin || shot.png!==undefined)return {state:"stop"};
+        return task.observer.identical(shot.frame.id);
+      }
+      if(!shot.png)return {state:"stop"};
       const png = await pageFramePng(Buffer.from(shot.png,"base64"), shot.frame);
+      if (passive)return task.observer.sample(png,shot.frame.id,true);
       if ("observer" in task) return task.observer.sample(png, shot.frame.id);
       const decision = await task.matcher.sample(png, task.tick, shot.frame.id);
       if (!("point" in decision)) return decision;
@@ -2986,6 +3008,10 @@ export class ComputerSession {
             if (batch && performance.now() - started >= SEQUENCE_ELAPSED_MS) return finish(this.result("refused", "Sequence time budget reached."), `${SEQUENCE_ELAPSED_MS / 60000} min elapsed budget reached during admission; no more steps dispatched.`);
             if (!await this.undisturbed(entry,cycle) || signal?.aborted || (flowAllowed && !flowAllowed()))
               return finish(this.result("refused", "Input generation, window or desktop activity changed. Stop; no further input dispatched."), "Interrupted before dispatch.");
+            if(observed.senseUntil!==undefined && (batch || !isCoordinateScroll(step) || delivery_mode!=="background" ||
+              !await this.driver.flowWindowReady?.(entry.target,entry.identity) || !await this.undisturbed(entry,cycle) ||
+              signal?.aborted || performance.now()>=observed.senseUntil))
+              return finish(this.result("refused","The sensed window is no longer current. Nothing sent."));
             // Input may change the page, so the window's DOM snapshot retires with its native capture.
             entry.observation = undefined; entry.detail = undefined; entry.dom = undefined;
             const pointerAction = isPointerMove(step.action) || isCoordinateScroll(step) || ["click", "right_click", "double_click", "drag"].includes(step.action) || (step.action === "hold" && !!step.actions?.length) ||

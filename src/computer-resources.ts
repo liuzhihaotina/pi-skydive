@@ -25,6 +25,7 @@ import { SemanticPins, parseFind } from "./visual-query.ts";
 import { WindowsInk } from "./vision-ocr.ts";
 import { PreviewScan, ScanReader, scanRequest, type ScanItem } from "./visual-scan.ts";
 import { RegionObserver } from "./visual-memory.ts";
+import { senseRequest, VisualSense, type SenseGrab, type SenseReport } from "./visual-sense.ts";
 import type { PageFrame } from "./web-geometry.ts";
 import { checkedName, type ProcessHealth } from "./machine-host.ts";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
@@ -138,6 +139,8 @@ export interface InputPlan {
   space?: "page" | "window";
   /** Click only: the page-image that supplies this point's coordinates. */
   frameId?: string;
+  /** Private one-use comparison proof. Never accepted from a tool argument. */
+  senseProof?: string;
   /** The native command without its target, or why native windows cannot run it. */
   native: Record<string, unknown> | string;
   /** The Playwright action without its target, or why browser pages cannot run it. */
@@ -387,6 +390,12 @@ function only(value: Record<string, unknown>, fields: readonly string[]): void {
   if (Object.keys(value).some(key => !fields.includes(key))) throw new ComputerRequestError("Command contains unsupported fields.");
 }
 
+interface Sensing {
+  ref:string; origin:string; page:boolean; session:ComputerSession; job:AbortController;
+  observer:VisualSense; grab:SenseGrab; valid:()=>boolean; checking:boolean;
+  lastId?:string; started?:number; since:number;
+}
+
 /** Addressable projections of one ComputerSession. Cached descriptors never acquire native pixels. */
 export class ComputerResources {
   private readonly snapshots = new Map<string, Snapshot>();
@@ -400,6 +409,13 @@ export class ComputerResources {
   private readonly sandboxWork = new Map<string, { summary: string; startedAt: number }>();
 
   private readonly flows = new WindowFlows();
+  private sensing?:Sensing;
+  private requestIndex=0;
+  private providerWait?:number;
+  providerWaiting(active:boolean) {
+    this.providerWait=active?++this.requestIndex:undefined;
+    this.sensing?.observer.providerPhase(this.providerWait);
+  }
   private readonly routes = new Map<string, AbortController>();
   private readonly routeOwner = new AsyncLocalStorage<AbortController>();
   private readonly drafts = new Map<string, AbortController>();
@@ -439,7 +455,10 @@ export class ComputerResources {
     this.recognizing?.abort(); this.pins.clear(); this.ink.close();
     for (const draft of this.drafts.values()) draft.abort();
     for (const job of this.routes.values()) job.abort();
-    return Promise.all([this.flows.cancelAll(clear), this.outputs.cancelAll(clear)]).then(() => {});
+    this.providerWaiting(false);
+    const monitor=this.sensing;
+    return Promise.all([this.flows.cancelAll(clear), this.outputs.cancelAll(clear),
+      ...(monitor?[this.releaseSense(monitor,true)]:[])]).then(() => {});
   }
 
   /** Current resources, not the native runtime itself, hold the agent awake. */
@@ -447,7 +466,8 @@ export class ComputerResources {
     const sessions = new Set([this.local, ...[...this.machines.values()].map(item => item.session),
       ...[...this.sandboxes.values()].map(item => item.session), ...this.closingSessions]);
     const sandboxes = [...this.sandboxWork.values()].map(work => ({ kind: "computer" as const, ...work, state: "open" as const, wakes: false as const }));
-    return [...sandboxes, ...this.flows.pending(), ...this.outputs.pending(), ...[...sessions].flatMap(session => session?.pendingBrowsers() ?? [])];
+    const sense=this.sensing?.observer.running?[{kind:"computer" as const, summary:"Read-only change monitor",startedAt:this.sensing.since,state:"open" as const,wakes:false as const}]:[];
+    return [...sandboxes, ...sense, ...this.flows.pending(), ...this.outputs.pending(), ...[...sessions].flatMap(session => session?.pendingBrowsers() ?? [])];
   }
   /** Started remote machines by name. The local machine is the session getSession returns. */
   private readonly machines = new Map<string, OpenedMachine>();
@@ -876,6 +896,38 @@ export class ComputerResources {
   /** Acquire a requested native projection, or inspect one explicitly issued observation; the receipt names its machine. */
   async read(address: ComputerAddress, cwd: string, views?: readonly string[], signal?: AbortSignal): Promise<ComputerResult | undefined> {
     const cycle=this.inputCycle;
+    const autoSense=views?.includes("sense");
+    if(autoSense && views){
+      const kind=views.includes("page-image")?"page":"window";
+      if(!this.fast || address.kind!=="window" || this.remoteWindow(address.ref) || views.length!==2 ||
+         (kind==="window" && !views.includes("image")) || !this.local?.quickTargets().some(t=>t.ref===address.ref && t.kind===kind) ||
+         (this.sensing && this.sensing.ref!==address.ref))
+        throw new ComputerRequestError("Use sense with exactly image or page-image on a local owned window.");
+      views=views.filter(v=>v!=="sense");
+    }
+    const monitor=this.sensing;
+    if(address.kind==="window" && monitor?.ref===address.ref){
+      if(monitor.checking)throw new ComputerRequestError("A guarded comparison is already in progress.");
+      await this.releaseSense(monitor,true);this.checkCycle(cycle);
+    }
+    if(autoSense && address.kind==="window"){
+      // Reserve before the first asynchronous Read, not only after decoding its pixels.
+      const ref=address.ref,job=this.reserveSensor(ref);
+      try {
+        const result=await this.routeOwner.run(job,()=>this.read(address,cwd,views,signal));
+        if(result?.details.status!=="observed")return result;
+        if(job.signal.aborted || signal?.aborted || cycle!==this.inputCycle)throw Error("Interrupted");
+        const d=result.details;
+        const observation=d.page_frame?"frame:"+d.page_frame.id:computerSource("observation",d.observation_id??"");
+        d.sense=await this.startSense(senseRequest({action:"start",observation}),cwd,signal,job);
+        return result;
+      }catch{
+        this.retireWindow(ref);this.needsRead.add(ref);
+        throw new ComputerRequestError("Could not arm the requested sensor. No input authorized.");
+      }finally{
+        if(this.routes.get(ref)===job && this.sensing?.job!==job)this.routes.delete(ref);
+      }
+    }
     // On controlled browsers the default input addresses the page. In the trial, default Read matches it.
     // An explicit full/image/ui still means the native window, including the browser's own controls.
     if (this.fast && address.kind === "window" && !views?.length && (await this.routeAddress(cwd, address, signal)).session.isBrowserWindow(address.ref))
@@ -1173,6 +1225,7 @@ export class ComputerResources {
   }
   private async deleteAt(address: ComputerAddress, cwd: string, force: boolean, signal?: AbortSignal): Promise<ComputerResult> {
     if (address.kind === "window") {
+      if(this.sensing?.ref===address.ref)await this.releaseSense(this.sensing,true);
       const session = await this.sessionFor(cwd, { window_ref: address.ref }, signal);
       this.retireWindow(address.ref);
       return force ? session.killOwned(address.ref, signal) : session.closeWindow(address.ref, signal);
@@ -1197,6 +1250,7 @@ export class ComputerResources {
   /** Take a window for this agent, or release it, so other agents' input into it is refused or allowed again. The receipt names its machine. */
   async claim(address: ComputerAddress, cwd: string, take: boolean, signal?: AbortSignal): Promise<ComputerResult> {
     if (address.kind !== "window") throw new ComputerRequestError("computer_window needs a window address from Search, Read or a name.");
+    if(!take && this.sensing?.ref===address.ref)await this.releaseSense(this.sensing,true);
     const place = this.place(address);
     const session = await this.sessionFor(cwd, { window_ref: address.ref }, signal);
     return this.stamp(place, await this.activity(address, place, "manage", signal,
@@ -1506,6 +1560,93 @@ export class ComputerResources {
     return { ...result, elapsed_ms:Math.round(performance.now()-started) };
   }
 
+  /** One sensor for one explicitly authorized view. Its frames never enter the
+   * observation registry. The only output is a bounded numeric event journal. */
+  async sense(raw:unknown,cwd:string,signal?:AbortSignal):Promise<SenseReport> {
+    const session=this.local,epoch=this.flowEpoch,mode=this.getMode();
+    if(!this.fast || !session || signal?.aborted)throw new ComputerRequestError("No fast local observation.");
+    const p=senseRequest(raw);
+    if("id" in p){
+      const w=this.sensing;
+      if(!w || w.observer.id!==p.id || w.checking)throw new ComputerRequestError("No current sensor with this id.");
+      if(p.action==="stop")await this.releaseSense(w,false);
+      else if(p.action==="wait")await w.observer.wait(signal);
+      if(signal?.aborted || epoch!==this.flowEpoch || mode!==this.getMode() || session!==this.local || (p.action!=="stop" && this.sensing!==w))
+        throw new ComputerRequestError("Sensor interrupted.");
+      return w.observer.report(p.after);
+    }
+    return this.startSense(p,cwd,signal);
+  }
+
+  private reserveSensor(ref:string) {
+    if(this.sensing || this.routes.has(ref) || this.routes.has("*quick*") || this.flows.busy(ref) || this.drafts.has(ref))
+      throw new ComputerRequestError("Stop the previous sensor or wait for the window to become idle.");
+    const job=new AbortController();
+    this.routes.set(ref,job);
+    return job;
+  }
+
+  private async startSense(p:ReturnType<typeof senseRequest>,cwd:string,signal?:AbortSignal,reservation?:AbortController) {
+    const session=this.local,epoch=this.flowEpoch,mode=this.getMode();
+    if("id" in p || !session || !this.fast || signal?.aborted)throw new ComputerRequestError("No current local image.");
+    const source=this.visualSource(p.observation,session),ref=source.window,page=source.source.startsWith("frame:");
+    const origin=page?source.source.slice(6):source.source;
+    this.checkFresh(ref);
+    const valid=()=>session===this.local && epoch===this.flowEpoch && mode===this.getMode() &&
+      source.valid() && session.quickTargets().some(t=>t.ref===ref && t.kind===(page?"page":"window"));
+    if(!valid() || this.remoteWindow(ref))throw new ComputerRequestError("The sensor requires a session-opened local window or disposable page.");
+    const state=page?undefined:this.snapshot(origin).result.details;
+    if(state?.popup_hint || state?.granularity && state.granularity!=="image")throw new ComputerRequestError("No authorized window frame.");
+    const layout=page?undefined:captureLayout(state!.state!,session.windowTarget(ref)!,session.windowFrame(ref)!.size);
+    const job=reservation??this.reserveSensor(ref);
+    let observer:VisualSense;
+    try {
+      if(this.routes.get(ref)!==job || job.signal.aborted)throw new ComputerRequestError("Lost window reservation.");
+      const owner=await this.routeOwner.run(job,()=>this.route(cwd,{window_ref:ref},signal));
+      if(owner.session!==session || !valid() || job.signal.aborted)throw new ComputerRequestError("The local owner changed.");
+      observer=await VisualSense.prepare(p,source.png,origin);
+      if(!valid() || this.sensing || this.routes.get(ref)!==job || this.flows.busy(ref) || job.signal.aborted || signal?.aborted)
+        throw new ComputerRequestError("Window changed during sensor setup.");
+    } catch(error) {
+      if(this.routes.get(ref)===job)this.routes.delete(ref);
+      this.retireWindow(ref);this.needsRead.add(ref);throw error;
+    }
+    const grab:SenseGrab=async(sink,stop,budget)=>{
+      if(!valid() || job.signal.aborted || stop.aborted)return {state:"stop"};
+      const start=performance.now();
+      const accept=(id:string)=>{
+        if(!valid() || stop.aborted || job.signal.aborted)return false;
+        w.lastId=id;w.started=start;return true;
+      };
+      const observer={
+        sample:async(png:Buffer,id:string,rawChanged?:boolean)=>accept(id)?sink.sample(png,id,rawChanged):{state:"stop" as const},
+        identical:async(id:string)=>page && accept(id)?sink.identical(id):{state:"stop" as const},
+      };
+      const result=page?await session.visualPageTick(ref,mode,stop,{observer,passive:true,tick:{revision:origin,step:{},phase:"verify",budget}}):
+        await session.monitorTick(ref,origin,mode,observer,layout!,stop,true);
+      return valid() && !job.signal.aborted?result:{state:"stop"};
+    };
+    const w:Sensing={ref,origin,page,session,job,observer,grab,valid,checking:true,since:Date.now()};
+    this.sensing=w;observer.providerPhase(this.providerWait);
+    try{
+      await observer.arm(grab,signal);
+      if(this.sensing!==w || !valid() || signal?.aborted)throw Error("Sensor interrupted while arming");
+      return observer.report();
+    }catch(error){await this.releaseSense(w,true);throw error;}
+    finally{w.checking=false;}
+  }
+
+  private async releaseSense(w:Sensing,interrupted:boolean) {
+    if(this.sensing!==w)return;
+    w.checking=true;
+    if(interrupted)w.job.abort();
+    await w.observer.close(interrupted?"interrupted":"stopped");
+    if(this.sensing!==w)return;
+    this.sensing=undefined;
+    if(this.routes.get(w.ref)===w.job)this.routes.delete(w.ref);
+    this.retireWindow(w.ref);this.needsRead.add(w.ref);
+  }
+
   clearQuick(){this.local?.clearQuick();}
 
   /** The input event does not start an agent run. Give each direct request a
@@ -1759,6 +1900,35 @@ export class ComputerResources {
   async input(address: ComputerAddress, cwd: string, plan: InputPlan, signal?: AbortSignal): Promise<ComputerResult> {
     if (address.kind !== "window" && address.kind !== "viewport")
       throw new ComputerRequestError("Give the window address from Search, Read or a name, such as computer:<machine>/w3qk or computer:game, or a viewport address such as computer:game/pano.");
+    const w=this.sensing;
+    if(w?.ref===address.ref)return this.guardedInput(w,address,structuredClone(plan),cwd,signal);
+    return this.ordinaryInput(address,cwd,plan,signal);
+  }
+
+  private async guardedInput(w:Sensing,address:ComputerAddress & {ref:string},plan:InputPlan,cwd:string,signal?:AbortSignal):Promise<ComputerResult>{
+    if(w.checking)throw new ComputerRequestError("The sensor is busy; do not queue input.");
+    w.checking=true;
+    const refused=():ComputerResult=>({content:[{type:"text",text:"Sense guard: stale or unsupported plan. No input sent. Inspect a fresh window and decide again."}],
+      isError:true,details:{status:"refused",mode:this.getMode(),window_ref:w.ref,state:{code:"sense_recheck_required"},sense:w.observer.report()}});
+    try {
+      const allowed=address.kind==="window" && !plan.then && !plan.foreground && !plan.target && !plan.space &&
+        (w.page ? plan.frameId===w.origin && plan.label==="click" && !!plan.point && typeof plan.native!=="string" &&
+          plan.native.action==="click" && !plan.native.button && !plan.native.modifiers && !plan.native.count
+          : plan.label==="scroll" && plan.motionOnly && !plan.frameId && typeof plan.native!=="string" &&
+            plan.native.action==="scroll" && plan.native.unit==="wheel_detents" && !!plan.native.delta_x!==!!plan.native.delta_y);
+      if(!allowed || !w.valid() || !await w.observer.check(w.grab,signal) || !w.valid() || w.job.signal.aborted || w.started===undefined || !w.lastId ||
+          this.sensing!==w || signal?.aborted){
+        await w.observer.close();return refused();
+      }
+      if(!w.page && !w.session.restrictSensedWheel(w.ref,w.origin,w.started+250,plan.point))return refused();
+      const cancel=signal?AbortSignal.any([signal,w.job.signal]):w.job.signal;
+      const guarded=w.page?{...plan,senseProof:w.lastId}:plan;
+      const result=await this.routeOwner.run(w.job,()=>this.ordinaryInput(address,cwd,guarded,cancel));
+      return {...result,details:{...result.details,observation_id:undefined,dom:undefined,successor:{reason:"Guard consumed. Read again before further input."},sense:w.observer.report()}};
+    }finally{await this.releaseSense(w,false);}
+  }
+
+  private async ordinaryInput(address:ComputerAddress & {ref:string},cwd:string,plan:InputPlan,signal?:AbortSignal):Promise<ComputerResult>{
     this.checkFresh(address.ref);
     // In a viewport, points are pixels of the viewport's image and its pixels show what the action changed.
     const viewport = address.kind === "viewport" ? this.viewport(address) : undefined;
@@ -1877,7 +2047,7 @@ export class ComputerResources {
     if (plan.frameId === undefined && dom && this.snapshots.has(dom)) return this.performAt({ kind: "observation", ref: dom, source: computerSource("observation", dom) }, cwd, JSON.stringify(command), signal,undefined,plan.motionOnly);
     if (plan.motionOnly)throw new ComputerRequestError("Motion-only page input requires a current DOM read.");
     this.retireWindow(window);
-    const result = await session.actPage(window, action, signal, plan.frameId);
+    const result = await session.actPage(window, action, signal, plan.frameId,plan.senseProof);
     return result.details.dom ? this.remember({ window_ref: window }, result) : result;
   }
 
@@ -1909,6 +2079,9 @@ export class ComputerResources {
     // The registry decides whether an observation still grounds input: a detail Read, a sequence or the registry's
     // size limit can spend it while the session still names it as the window's current one.
     const current = view.native && this.snapshots.get(view.native.id);
+    // Never replace a sensed observation with an automatic quiet capture, even on registry eviction.
+    if(this.sensing?.ref===window && (!current || this.sensing.origin!==view.native?.id || !view.native.width))
+      throw new ComputerRequestError("The sensed image expired. Read the window again.");
     if (view.native && !current) view = { ...view, native: undefined };
     // Actions that only exist on locators take a ref of the latest Read as the locator that names its element.
     if (refKind(target) === "hint" && (LOCATOR_ONLY.includes(action) || command.option !== undefined)) target = suggestLocator(this.hinted(view, target as string));

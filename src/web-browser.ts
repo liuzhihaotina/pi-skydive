@@ -494,7 +494,8 @@ export class WebBrowser {
     const action = args as WebAction;
     const sent = wsl && action.files
       ? { ...action, files: await Promise.all(action.files.map(file => file.startsWith("/") ? convert(file, "-w") : file)) } : args;
-    const page = await this.request<WebPage>(op, sent, signal, op === "act" ? 120_000 : undefined);
+    const guarded=op==="act" && "senseProof" in sent;
+    const page = await this.request<WebPage>(guarded?"senseClick":op, sent, signal, guarded?15000:op === "act" ? 120_000 : undefined);
     // The action already ran; an unconvertible path stays in Windows form rather than turning delivery into a refusal.
     if (wsl) for (const download of page.downloads ?? []) if (download.path) download.path = await convert(download.path, "-u").catch(() => download.path);
     return page;
@@ -513,7 +514,7 @@ export class WebBrowser {
     return new Promise<T>((resolve, reject) => {
       const lost = (message: string) => {
         this.pending.delete(id); settle();
-        if ((op === "flow" || op === "visualFrame" || op === "draft" || op === "quick") && this.child.stdin.writable) this.child.stdin.write(JSON.stringify({ cancelFlow: id }) + "\n");
+        if ((op === "flow" || op === "visualFrame" || op === "draft" || op === "quick" || op === "senseClick") && this.child.stdin.writable) this.child.stdin.write(JSON.stringify({ cancelFlow: id }) + "\n");
         reject(new WebError(message, false, true));
       };
       const abort = () => lost("Cancelled after the browser received the request; it may still complete.");
