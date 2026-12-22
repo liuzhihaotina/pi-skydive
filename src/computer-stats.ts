@@ -8,6 +8,8 @@ export class ComputerStats {
     scans:number; reads:number; gaps:number; longestGap:number;
     requestAt?:number; outputs:number; outputWait:number; longestWait:number; textStarts:number;
     plans:{prepared:number;claimed:number;discarded:number;overlap:number};
+    pace:Record<import("./computer-pace.ts").PaceSignal,number>;
+    lane:"normal"|"low";latency:Record<"normal"|"low",{count:number;ms:number}>;
   };
   private last?: string;
   quick(sample:import("./quick-commands.ts").QuickTiming) {
@@ -18,7 +20,13 @@ export class ComputerStats {
   start() {
     // Automatic continuations and retries can start another low-level run before agent_settled.
     this.run ??= { start: this.clock(), turns:0, requests:0, calls:0, errors:0, routeCalls:0, active:new Set(), busy:0, since:0, scans:0, reads:0, gaps:0, longestGap:0,
-      outputs:0, outputWait:0, longestWait:0, textStarts:0,plans:{prepared:0,claimed:0,discarded:0,overlap:0} };
+      outputs:0, outputWait:0, longestWait:0, textStarts:0,plans:{prepared:0,claimed:0,discarded:0,overlap:0},
+      pace:{offered:0,skipped:0,fast:0,review:0,blocked:0},
+      lane:"normal",latency:{normal:{count:0,ms:0},low:{count:0,ms:0}} };
+  }
+  pace(kind:import("./computer-pace.ts").PaceSignal){
+    const r=this.run;if(!r)return;
+    r.pace[kind]++;if(kind==="fast" && r.requestAt!==undefined)r.lane="low";
   }
   preflight(kind:"prepared"|"claimed"|"discarded",overlap:number){
     const p=this.run?.plans;if(!p)return;
@@ -26,7 +34,7 @@ export class ComputerStats {
   }
   turn() { if(this.run){this.run.turns++;this.run.requestAt=undefined;} }
   request() {
-    if(this.run){this.run.requests++;this.run.requestAt=this.clock();}
+    if(this.run){this.run.requests++;this.run.requestAt=this.clock();this.run.lane="normal";}
   }
   /** Only the event type, never a delta, prompt, message or tool argument. An
    * unpaired request (e.g. automatic retry) contributes no made-up latency. */
@@ -34,6 +42,7 @@ export class ComputerStats {
     const r=this.run;
     if(!r || r.requestAt===undefined || (kind!=="text_delta" && kind!=="toolcall_start"))return;
     const elapsed=this.clock()-r.requestAt;r.requestAt=undefined;
+    r.latency[r.lane].count++;r.latency[r.lane].ms+=elapsed;
     r.outputs++;r.outputWait+=elapsed;r.longestWait=Math.max(r.longestWait,elapsed);
     if(kind==="text_delta")r.textStarts++;
   }
@@ -62,6 +71,7 @@ export class ComputerStats {
     const now=this.clock();
     if(r.active.size)r.busy+=now-r.since;
     const last=r.active.size?now:r.last??now;
+    const mean=({count,ms}:{count:number;ms:number})=>count?`${Math.round(ms/count)} ms (n=${count})`:"n/a";
     this.last=`Computer run ${aborted?"aborted":"settled"}: ${Math.round(now-r.start)} ms from agent start, `+
       `${r.turns} turns, provider request events: ${r.requests||"not exposed"}. `+
       `${r.calls} computer tool starts (${r.routeCalls} routed, ${r.errors} errors, ${r.active.size} unfinished), `+
@@ -72,6 +82,9 @@ export class ComputerStats {
         `mean ${Math.round(r.outputWait/r.outputs)} ms, longest ${Math.round(r.longestWait)} ms. `:"First output timing unavailable. ")+
       (r.plans.prepared || r.plans.discarded?`Preflight: ${r.plans.prepared} started, ${r.plans.claimed} claimed, ${r.plans.discarded} discarded; `+
         `${r.plans.overlap} ms of claimed work before message end. Not verified effects or guaranteed savings. `:"")+
+      (r.pace.offered?`Pace: ${r.pace.offered} offered, ${r.pace.fast} low requested, ${r.pace.review} normal follow-ups, `+
+        `${r.pace.skipped} skipped, ${r.pace.blocked} blocked. Mean first output by requested lane: `+
+        `normal ${mean(r.latency.normal)}, low ${mean(r.latency.low)}. Different tasks, not an A/B comparison. `:"")+
       "Intervals can overlap and include network, scheduling and other work; not pure inference time or billing.";
   }
   reset() { this.run=undefined;this.last=undefined; }

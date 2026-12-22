@@ -38,6 +38,14 @@ For a series of actions, use `computer_session` to begin on the host machine bef
 
 `/computer-quick on` is an optional **user-only** input mode for exact navigation phrases on a single session-opened local target. Only describe it to the user; do not invoke it from tools, scripts or generated messages. `/computer-quick off` disables it. Never hand an uncertain operation off to another executor. Normal prompts still require the usual permissions and checks. See `docs:computer` for target restrictions and examples.
 
+### One simple visual decision (fast trial)
+
+Prefer a checked local flow or one Codemode script if the plan is known. Only when a **separate** visual decision is already necessary and `next_step` is available on `computer_read`, the normal planner can mark one non-sensitive Safe-mode read on a local window this session opened and holds. Use explicit `image` or disposable `page-image`. Do not mark ambiguous tasks, existing personal windows, history reads or final review. Do not add a request just to lower effort or change the user's `/computer-pace` setting.
+
+- `next_step:{action:"scan"}` permits only `computer_scan` regions on that image; `{action:"locate"}` means `computer_vision`. For an already authorized `list`, declare the exact `limit`, `max_scrolls` and optional `detents` within the schema. No active sensor for locate or list.
+- For an independently authorized isolated canvas click only, declare `{action:"click",label:"Search"}` (or the exact supported label) with `["page-image","sense"]`. Use the original frame, same window and required preflight. A sensor-backed scan also requires preflight. Never infer permission from this hint.
+- On a marked step use exactly one corresponding direct tool or a single literal Codemode return with JSON arguments, never a sequence. Use only actual evidence. If unclear, stop rather than guess. Leave interpretation and independent verification to normal effort; never retry on an uncertain result.
+
 ### Single-action routing (fast trial)
 
 - `computer_route` chooses a route before a single operation. Use `inspect` on a local, claimed Windows window for aggregate UIA counts only. Never treat this as a successful click, a list of writable fields or permission to act. Zero or timed-out counts do not establish a painted surface.

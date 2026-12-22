@@ -6,6 +6,8 @@ import {ComputerResources,requireComputerAddress as at} from "../src/computer-re
 import {ComputerSession,type Driver,type DriverResult} from "../src/session.ts";
 import {HumanStop} from "../src/human-stop.ts";
 import {DesktopTakeover} from "../src/desktop-takeover.ts";
+import {DesktopActivity} from "../src/desktop-activity.ts";
+import {VisualSettings} from "../src/native-visuals.ts";
 import {clickPlan,pressPlan,scrollPlan} from "../src/computer-tools.ts";
 
 const start={action:"start",observation:"computer:observation/o-demo"};
@@ -138,6 +140,29 @@ async function fixture(guarded=true,fast=true){
   return {cfg,human,cwd,driver,peer,r,win,observation,read,arm,scroll};
 }
 
+test.each(["stop","new view","release","mode","activity","settle","changed","revoke"])("pace handoff binds the original SAFE image: %s",async kind=>{
+  const f=await fixture(),activity=new DesktopActivity(new VisualSettings(),()=>"synthetic",f.human);
+  activity.attach({send:async()=>true});await activity.begin("Check a local chart");
+  f.driver.desktopActivity=activity;
+  if(kind==="changed")f.r.enableStream("serial");
+  const v=await f.r.read(f.win,f.cwd,kind==="changed"?["image","sense"]:["image"]);
+  const view=v!.details;
+  expect(f.r.paceSource(f.win.source,view,{action:"click",label:"Search"})).toBeUndefined();
+  expect(f.r.paceSource(f.win.source,view,{action:"list",max_scrolls:1,limit:6})).toBeUndefined();
+  const source=f.r.paceSource(f.win.source,view,{action:"scan"});
+  expect(source?.valid()).toBe(true);
+  if(kind==="stop")f.human.stop();
+  if(kind==="new view")await f.read();
+  if(kind==="release")await f.r.claim(f.win,f.cwd,false);
+  if(kind==="mode")f.cfg.mode="yolo";
+  if(kind==="activity")await activity.end("completed");
+  if(kind==="settle")await f.r.finishTurn(false);
+  if(kind==="changed"){f.cfg.pixels=b;await vi.waitFor(()=>expect(source!.valid()).toBe(false));}
+  if(kind==="revoke")await f.r.revokeInput();
+  expect(source!.valid()).toBe(false);
+  expect(vi.mocked(f.driver.call).mock.calls.every(([k])=>["get_window_state","release_window"].includes(k))).toBe(true);
+  await f.r.closeAll();
+});
 test.each(["unguarded","not fast","no explicit pixels","missing","mixed","remote","desktop"])("no implicit monitoring: %s",async kind=>{
   const f=await fixture(kind!=="unguarded",kind!=="not fast");
   if(kind==="no explicit pixels"){

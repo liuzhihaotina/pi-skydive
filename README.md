@@ -14,7 +14,7 @@ Pi Skydive is an experimental Windows desktop and browser automation extension f
 
 ## What changed
 
-V1–V20 are development milestones, not upstream npm releases. Reading text or locating a control does not grant permission to click it. A `delivered` receipt confirms delivery, not that the application did what the user intended.
+V1–V21 are development milestones, not upstream npm releases. Reading text or locating a control does not grant permission to click it. A `delivered` receipt confirms delivery, not that the application did what the user intended.
 
 | Stage | Change | Results and limits |
 | --- | --- | --- |
@@ -38,6 +38,7 @@ V1–V20 are development milestones, not upstream npm releases. Reading text or 
 | V18 | [Overlap local OCR with the end of a streamed reply](src/stream-plan.ts). One proposed scan or labelled canvas click; no speculative input. | 34 trusted single clicks and 12 exact reads across completed positive cases. No pointer events in 9 Chrome negative cases. The original Edge run stopped during setup of another case. |
 | V19 | [Reuse a verified search or preview workflow](src/workflow.ts) after a fresh check of the same window, controls and starting state. | In the three-step comparison, 4 → 2 provider requests and 6 → 1 computer tool calls. A hand-bundled script also used 2 requests. No action on a stored ID alone. |
 | V20 | [Read a visual list across screens](src/visual-list.ts). Register the overlap, OCR only newly revealed cells, and retain the positions of repeated records. | A 20-row synthetic list needed 5 verified wheel requests with no intermediate model turns. This reads visible cells, not unopened detail pages. |
+| V21 | [Lower reasoning effort for one declared visual step](src/computer-pace.ts) on a session-owned Safe window. | 132/132 designated sequences used `max → low → max` on a scripted provider. No change to the model or global thinking level. |
 
 ## Benchmarks
 
@@ -125,6 +126,38 @@ Real Pi RPC, a scripted local provider and a synthetic English catalogue. Each s
 
 Continuous reading reduced the median by **33.92% vs. separate turns** and **30.43% vs. the manual loop**. Both reference paths used the same scanner, limited to one scroll per call; this is not an upstream comparison. The third Edge rotation was interrupted before its continuous run sent a wheel. It returned no text; the unpaired manual run (7,195 ms) is also excluded. A separate calibrated Chrome example read 80/80 fields on 20 mock Chinese job cards in 6,835 ms. This is not accuracy on a real recruitment site. [Test](test/live/visual-list.live.ts) · [Use and limits](docs/computer-resources.md#continuous-visual-lists-windows-fast-trial)
 
+### V21: one request at lower effort
+
+When an image needs a separate, simple decision, the planner can declare the next tool on the read. Only that next eligible request uses `low`. The next ordinary request uses the original effort. No model switch or extra review request. Prefer one local script when the plan is already known.
+
+We tested real Pi RPC with disposable Chrome and Edge windows against a **scripted local provider**, using Chat Completions, Responses and Responses with configuration updates. Across 228 prompts and 612 HTTP requests, all 132 eligible cases with pace enabled showed `max → low → max`. The 72 positive cases included 12 trusted single clicks. None of the 60 negative cases produced a click. The other 96 prompts kept their original settings.
+
+| Same region scan, 18 trials per cell | Pace off | Pace on |
+| --- | ---: | ---: |
+| Median RPC time with the screenshot | 759.5 ms | 758.0 ms |
+| Median RPC time with frame metadata only | 711 ms | 718 ms |
+| Requests per scan | 3 | 3 |
+
+**This tests routing, not a cloud speedup.** With screenshots, 15 reads per session accumulated 390 inline image occurrences over 51 requests. Total JSON bodies across 6 sessions were 78,849,063 bytes vs. 9,421,263 with metadata only (8.37×). The scripted planner already knew the layout. Omitting images is not equivalent for a real visual decision. [Test](test/live/pace.live.ts) · [Eligibility and limits](docs/computer-resources.md#one-step-reasoning-pace-windows-fast-trial)
+
+<details>
+<summary>Reproduce one V21 run in PowerShell</summary>
+
+After setup, use a fresh shell, an idle Windows desktop and an installed Chrome or Edge. Tested with the npm installation of Pi 1.10.0. This runs only the local fixture; do not use personal pages. Each run tests both pace settings. Repeat separately with `LIVE_PACE_WIRE` set to `completions`, `responses` or `update`; `LIVE_PACE_IMAGES` set to `1` or `0`; and `LIVE_PACE_EDGE` set to `1` for Edge or `0` for Chrome. Stop on intervention.
+
+```powershell
+$env:PI_QUICK_CLI = Join-Path (npm.cmd root -g) '@earendil-works/pi-coding-agent/dist/bundle/cli.js'
+$env:LIVE_MACHINE = 'local'
+$env:LIVE_PACE = '1'
+$env:LIVE_PACE_FULL = '1'
+$env:LIVE_PACE_WIRE = 'update'
+$env:LIVE_PACE_IMAGES = '1'
+$env:LIVE_PACE_EDGE = '0'
+npm.cmd run test:live -- test/live/pace.live.ts --maxWorkers=1 --bail=1 --reporter=verbose
+```
+
+</details>
+
 ### Three detail panels: model round trips vs. local execution
 
 All three strategies used V14 with real Pi RPC, Codemode, disposable Chrome and local OCR. **The model provider was scripted.** Each strategy ran three times in rotating order. All 9 tasks passed, with 27/27 trusted clicks and corresponding completion events independently verified.
@@ -162,8 +195,9 @@ pi.cmd --no-session --no-extensions -e builtin:tool-search -e builtin:codemode -
 - Streaming preflight is **off by default**. In a trusted session on non-sensitive test data only, set `$env:PI_COMPUTER_USE_STREAM = '1'` before the launch command above. Local OCR of the already authorized image may start **before** the final tool approval; no early input or result release. Omit this flag if that is inappropriate.
 - Workflows are **off by default**. For a private test in Safe mode, set `$env:PI_COMPUTER_USE_WORKFLOW = '1'` before launching. Each run needs fresh authorization. A template is local to this session, window and document. It is not a macro recorder or authorization for sensitive actions.
 - Continuous reading is **off by default**. Set `$env:PI_COMPUTER_USE_LIST = '1'` before launch to expose `computer_scan.list`. It never clicks, types or opens details. A pre-existing native window requires a separate, user-only, one-shot rectangle and downward wheel budget for scrolling. That policy was tested with a simulated driver, not a personal account.
+- For [one-step reasoning pace](docs/computer-resources.md#one-step-reasoning-pace-windows-fast-trial), use `/computer-pace status`, `/computer-pace on` or `/computer-pace off` while idle. Off by default except in a matching development profile. `PI_COMPUTER_USE_PACE=0` removes the option.
 - For a trusted local checkout, the [optional development profile](docs/computer-resources.md#local-development-profile-and-idle-reload) supports type-checked reloads while idle. Use `/skydive status` to see the loaded revision, feature flags and watch state.
-- Local validation passed `npm run typecheck` and **1,543 unit tests across 64 relevant files**. V20 live validation was partial on Edge. This is not the entire CI suite or proof of universal app support. Native Windows background point clicks may still return `unknown`; browser success does not resolve that limitation.
+- Local validation passed `npm run typecheck` and **1,702 unit tests across 65 relevant files**. The original V18 Chrome regression recorded two unexpected pre-plan moves. A passive control reproduced them without input calls; isolating browser launch from the test page passed all 6 cases. V20 live validation was partial on Edge. This is not the entire CI suite or proof of universal app support. Native Windows background point clicks may still return `unknown`; browser success does not resolve that limitation.
 
 ---
 

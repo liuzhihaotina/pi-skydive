@@ -341,9 +341,35 @@ This opt-in configuration lives in `pi-skydive-dev.json` in the **agent director
 {"root":"D:/dev/pi-skydive","watch":true,"list":true,"workflow":true,"stream":"serial"}
 ```
 
-The matching root enables the fast trial. `stream` accepts `off`, `serial` (no speculative OCR) or `overlap` (early local recognition of already authorized images). Explicit `PI_COMPUTER_USE_*` feature flags take precedence. This file does not select a desktop mode or grant permission to use a window.
+The matching root enables the fast trial and defaults the one-step pace option to on. `stream` accepts `off`, `serial` (no speculative OCR) or `overlap` (early local recognition of already authorized images). Explicit `PI_COMPUTER_USE_*` feature flags take precedence. This file does not select a desktop mode or grant permission to use a window.
 
 After switching packages, start a new Pi process or issue `/reload` in an idle interactive session. `/skydive status` shows the loaded source fingerprint, path and feature flags. `/skydive pause` and `/skydive resume` control this session's watcher. `/skydive check` checks for pending changes. Edits to source, runtime scripts, skills or the computer guide are debounced and must pass local TypeScript checking before automatic reload. Reload waits for idle, an empty interactive editor and queue, and no active computer session resources such as claims, browsers, watches, sandbox, shortcuts or an emergency stop. In TUI and RPC the update uses Pi's full resource reload, not live replacement inside a running action. Extension-local state may reset. Print and JSON sessions do not watch files. No Git pulls, package installs or model requests are part of this watcher. Settings, dependencies, native binaries and the profile itself require manual maintenance. A successful typecheck does not guarantee runtime correctness. A newly launched process reads the current files directly, so do not restart midway through a broken edit.
+
+#### One-step reasoning pace (Windows fast trial)
+
+Use this only if a model already needs to see an image or its measurements to choose **one simple next step**. Prefer one local flow or one checked script if the steps are known. Do not split a task just to use this feature. It grants no permission to access a new target or to send input.
+
+- In the standalone fast trial, use `/computer-pace status`, `on` or `off` while idle. These are user commands, not tools. The switch is recorded on the current Pi session branch, not in model settings. Without a development profile it starts off unless `PI_COMPUTER_USE_PACE=1`. Setting `PI_COMPUTER_USE_PACE=0` before starting Pi removes the option and command, including on a branch with a saved preference.
+- The normal planner declares `next_step` on a single explicit `computer_read` of a local window opened and held by this session in **Safe** mode, with computer activity active. Use `image` for Windows or `page-image` for a disposable page. No displays, attached or existing personal windows, remote sessions, sensitive data, ambiguous intent or final decisions. Answering ordinary prompts, running unmarked tools and selecting a model are unaffected.
+- The **immediately following** eligible request may use the same model with `low` effort. The declaration expires after 20 seconds. At most 4 such requests before the agent settles, never two in succession. Return only the matching tool, directly or via one literal Codemode statement like `return await tools.computer_scan({...});` with strict JSON arguments. No additional calls or code. Only expose the non-sensitive evidence needed for that decision. If pixels are required in Codemode, explicitly return the image as well as the frame ID in the preceding read turn.
+- On a mismatch, interruption, missing permission, changed target, expired guard or uncertain effect, stop. Do not switch to an unguarded route or repeat an input. A declaration is a scheduling hint, **not** a replacement for the usual tool approvals, fresh checks, monitor or independent result verification. Even if no request is lowered, the original tool safety rules still apply.
+
+| Declaration on the read | Next tool on the same observation |
+| --- | --- |
+| `{"action":"scan"}` | `computer_scan` with `regions` only. If the read used `sense`, include the current `preflight:{id}`. |
+| `{"action":"locate"}` | `computer_vision` on the original region. No input or active sensor. |
+| `{"action":"list","limit":8,"max_scrolls":0}` | `computer_scan.list` enabled separately. Match the budget exactly: 1–20 physical rows, 0–6 scrolls, 1–3 notches per scroll (default 1, omit for zero scrolls). No sensor. Any motion needs prior authorization. |
+| `{"action":"click","label":"Search"}` | One separately authorized `computer_click` on an isolated disposable canvas. Requires `["page-image","sense"]` and serial or overlap preflight. Supply the same window, original frame, centre point, sensor ID, label and bounded search rectangle. The existing preflight can veto but never retarget. |
+
+For example, when the user has requested a non-sensitive label read and a separate visual decision is necessary, the normal read may look like this:
+
+```json
+{"path":"computer:chart","views":["page-image"],"next_step":{"action":"scan"}}
+```
+
+Use only the actual new frame and visible geometry, never coordinates copied from an example. A normal-effort follow-up should verify the result. **No extra provider request is forced** if the model stops with text or the run ends. The feature edits an existing higher effort only on recognized streaming OpenAI-compatible Chat Completions, Responses or a trailing Responses configuration update. Pi's single-image attachment wrapper is accepted only for an actual single-image result. No new model, endpoint, global thinking level, token budget or tool choice is set. Incompatible models, ambiguous payloads, user intervention or unrelated results keep the original request. Other extensions or providers may still change or ignore the requested effort.
+
+`/computer-stats` reports offers, low requests, ordinary follow-ups, skipped offers, pace-gate rejections and per-group mean waits to the first text or tool start. These groups do different work; they are not a speed comparison. Counts are not billed requests or confirmations that a provider honored an effort setting.
 
 #### Continuous visual lists (Windows fast trial)
 

@@ -52,7 +52,7 @@ type Proposal={name:string;args:unknown;plan:StreamPlan};
 const MAX_BYTES=8192;
 // A complete JSON object, not the SDK's partial object (which can be auto-repaired).
 // Round-tripping also rejects duplicate keys, escaped key aliases and non-canonical numbers.
-function literal(raw:string):unknown {
+export function literal(raw:string):unknown {
   const parsed=JSON.parse(raw);
   const compact=raw.replace(/"(?:[^"\\]|\\.)*"|[ \t\r\n]+/g,s=>s.startsWith('"')?s:"");
   if(!parsed || typeof parsed!=="object" || Array.isArray(parsed) || JSON.stringify(parsed)!==compact)throw Error("Not one JSON object");

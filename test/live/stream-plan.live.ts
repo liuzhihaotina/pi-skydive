@@ -11,6 +11,13 @@ import {SCRIPT_HELPERS} from "../fixtures/standalone-computer.ts";
 
 const enabled=process.platform==="win32" && process.env.LIVE_MACHINE==="local" && process.env.LIVE_STREAM==="1";
 const full=process.env.LIVE_STREAM_FULL==="1",channel=process.env.LIVE_STREAM_EDGE==="1"?"msedge":"chrome";
+// Optional isolation for Chromium launch events. The inert first document
+// has no targets. Keep its journal separate; never suppress an event on the chart.
+const landing=process.env.LIVE_STREAM_LANDING==="1";
+const inert=`<!doctype html><title>Local launch surface</title><script>
+const record=name=>fetch(location.pathname+'/'+name,{method:'POST',keepalive:true});
+window.onmousemove=e=>record(e.movementX||e.movementY?'delta':'still');
+window.onmousedown=window.onclick=window.onwheel=window.onkeydown=()=>record('bad');</script>`;
 const chart=`<!doctype html><meta charset="utf-8"><title>Staged search chart</title>
 <style>body{margin:0;overflow:hidden}canvas{display:block}</style><canvas></canvas><script>
 const c=document.querySelector('canvas'),g=c.getContext('2d'),w=c.width=innerWidth,h=c.height=innerHeight;
@@ -43,8 +50,11 @@ if(!negativeOnly){
 for(const kind of full || negativeOnly?["stale","wrong","deny","overlay","nonliteral","duplicate","stale-scan","during-approval","deny-scan"]:["stale","deny"])
   cases.push({mode:"overlap",kind,tail:kind.startsWith("stale")?1400:750,warm:false});
 const only=process.env.LIVE_STREAM_GROUP;
-if(only==='probe'){
-  cases.splice(0,cases.length,...Array.from({length:3},()=>({kind:'probe',mode:'serial' as const,tail:750,warm:true})));
+if(only==='probe'||only==='probe-cold'){
+  // A cold passive control keeps the same setup as the regular click/scan
+  // cases, but only asks for sensor status. All pointer events stay logged.
+  const warm=only==='probe';
+  cases.splice(0,cases.length,...Array.from({length:warm?3:6},()=>({kind:'probe',mode:'serial' as const,tail:750,warm})));
 }else if(only) {
   const selected=cases.filter(c=>only===(c.warm?"warm":c.tail===0?"zero":c.kind));
   if(!selected.length)throw Error("No selected stream trials");
@@ -58,6 +68,7 @@ test.skipIf(!enabled)("stream only cached OCR before Pi approval, then revalidat
   let index=0,base="",n=0,complete=0,released=0,receipt=0,approved=0,first=0,images=0,cleanup=false;
   const journals=new Map<number,{name:string;time:number}[]>(),controls=new Map<number,(s:string)=>void>();
   const close=SCRIPT_HELPERS+`await tools.computer_session({action:'end'});await closeAll();text('Closed');`;
+  const launch=new Map<number,string[]>();
   let gotScan=false,approvalCalls=0;
   const server=createServer(async(req,res)=>{
     const uri=req.url??"",testCase=cases[index],kind=testCase.kind;
@@ -65,6 +76,12 @@ test.skipIf(!enabled)("stream only cached OCR before Pi approval, then revalidat
     if(control){res.writeHead(200,{'Content-Type':'text/event-stream','Cache-Control':'no-store'});res.write(': open\n\n');
       controls.set(+control[1],s=>res.write('data: '+s+'\n\n'));return;}
     if(event){journals.get(+event[1])?.push({name:event[2],time:performance.now()});res.writeHead(204).end();return;}
+    const start=landing && /^\/launch\/(\d+)(?:\/(still|delta|bad))?$/.exec(uri);
+    if(start){
+      if(start[2]){launch.get(+start[1])?.push(start[2]);res.writeHead(204).end();}
+      else {res.writeHead(200,{"Content-Type":"text/html;charset=utf-8","Cache-Control":"no-store"});res.end(inert);}
+      return;
+    }
     if(uri==="/v1/preflight"){
       approvalCalls++;
       if(!released || approved || cleanup){res.writeHead(409).end();return;}
@@ -85,8 +102,10 @@ test.skipIf(!enabled)("stream only cached OCR before Pi approval, then revalidat
     if(!cleanup && request===1){
       const code=SCRIPT_HELPERS+`
         await tools.computer_session({action:'begin',intent:'Test a local search chart with an optional OCR preflight'});
-        const opened=await tools.computer_open({at:'computer:machine/local',browser:'${channel}',url:'${base}/${index}'});
+        const opened=await tools.computer_open({at:'computer:machine/local',browser:'${channel}',url:'${base}/${landing?'launch/':''}${index}'});
         if(!opened.window||opened.outcome!=='observed')throw Error('No owned browser');
+        ${landing?`const nav=await tools.computer_browser({window:opened.window,action:'navigate',url:'${base}/${index}'});
+        if(nav.outcome!=='delivered')throw Error('No chart navigation');`:""}
         if(${testCase.warm}){
           const before=await tools.computer_read({path:opened.window,views:['page-image']});
           const frame=/frame:[a-zA-Z0-9_-]+/.exec(body(before));
@@ -138,7 +157,7 @@ test.skipIf(!enabled)("stream only cached OCR before Pi approval, then revalidat
     }
     for(const [i,trial] of cases.entries()){
       index=i;const {mode,kind}=trial,c=clients.get(mode)!;pending=c;
-      n=complete=released=receipt=approved=first=images=approvalCalls=0;gotScan=false;journals.set(i,[]);
+      n=complete=released=receipt=approved=first=images=approvalCalls=0;gotScan=false;journals.set(i,[]);launch.set(i,[]);
       const start=performance.now();
       const events=await c.promptAndWait('Inspect the synthetic Search chart. Read the label or make one approved, guarded click on Search if unchanged.',undefined,50000);
       const totalMs=Math.round(performance.now()-start);await sleep(100);
@@ -165,7 +184,7 @@ test.skipIf(!enabled)("stream only cached OCR before Pi approval, then revalidat
           error:!!e.isError,frame:!!info?.page_frame,monitor:info?.sense?.state,stale:info?.sense?.stale,
           stop:e.result?.content?.some(t=>t.text?.includes('human_stop:'))??false};
       });
-      const report={channel,i,...trial,n,images,setup,initial:sensor?{state:sensor.state,stale:sensor.stale,ms:sensor.first_ms}:null,
+      const report={channel,i,...trial,n,images,...(landing?{launch:launch.get(i)}:{}),setup,initial:sensor?{state:sensor.state,stale:sensor.stale,ms:sensor.first_ms}:null,
         actions:actions.length,attempts:info?.action_attempts?.length??0,status,scanRead,gotScan,approvalCalls,approved:!!approved,
         timing,frames:info?.sense?.frames??info?.frames,check:info?.sense?.check_ms??info?.check_ms,
         dispatchAge:/comparison expired before dispatch \((\d+) ms\)/.exec(info?.receipt??'')?.[1],
@@ -177,6 +196,7 @@ test.skipIf(!enabled)("stream only cached OCR before Pi approval, then revalidat
       if(stopped)pending=undefined; // only session shutdown, never another prompt after a human stop
       expect(stopped,'Stop signalled by the driver').toBe(false);
       expect(gone).toBe(true);expect(n).toBe(4);expect(images).toBe(0);expect(first).toBeGreaterThan(0);
+      expect(launch.get(i)).not.toContain('bad');
       expect(tagged).not.toContain('bad');
       if(kind==='probe'){
         expect(approvalCalls).toBe(0);expect(actions).toHaveLength(0);
@@ -209,6 +229,7 @@ test.skipIf(!enabled)("stream only cached OCR before Pi approval, then revalidat
         expect(ends.some(e=>e.isError && e.toolCallId.startsWith('q'+i+'r2'))).toBe(true);
       }
     }
+    for(const events of launch.values())expect(events).not.toContain('bad');
   }finally{
     if(pending){cleanup=true;n=0;await pending.promptAndWait('Close temporary test resources only.',undefined,15000).catch(()=>undefined);}
     for(const c of clients.values())await c.stop();server.close();server.closeAllConnections();await rm(cwd,{recursive:true,force:true,maxRetries:5});

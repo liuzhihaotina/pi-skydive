@@ -14,7 +14,7 @@ Pi Skydive 是 [Pi](https://pi.dev/) 的 Windows 桌面与浏览器自动化实�
 
 ## 优化清单
 
-V1–V20 是本分支的开发阶段，不是上游的 npm 版本号。分析文字、定位控件和获得输入权限是三件不同的事。识别不确定时停止，不把“驱动已送达”当作业务成功。
+V1–V21 是本分支的开发阶段，不是上游的 npm 版本号。分析文字、定位控件和获得输入权限是三件不同的事。识别不确定时停止，不把“驱动已送达”当作业务成功。
 
 | 阶段 | 改动 | 实测或能力边界 |
 | --- | --- | --- |
@@ -38,6 +38,7 @@ V1–V20 是本分支的开发阶段，不是上游的 npm 版本号。分析文
 | V18 | [模型响应流结束前并行做本地文字识别](src/stream-plan.ts)。每次只准备一条读取或有标签的画布点击，不提前派发输入 | 已完成的正例有 34 次可信单击、12 次精确读取。Chrome 的 9 个反例无指针事件。Edge 原测试在后续用例准备阶段中断。 |
 | V19 | [复用已验证的搜索或预览流程](src/workflow.ts)，重新检查同一窗口、控件和起始状态 | 三步对照中，提供方请求 4 → 2 次，电脑工具调用 6 → 1 次。手写合并脚本也是 2 次请求。仅有流程编号不能授权操作。 |
 | V20 | [跨屏连续读取视觉列表](src/visual-list.ts)，核对重叠区域，只识别新出现的字段，保留重复记录的位置 | 20 行合成列表经过 5 次已核验的滚动，途中无需模型再决策。只读可见字段，不读取未打开的详情页。 |
+| V21 | [只为一次已声明的视觉操作降低推理档位](src/computer-pace.ts)，限 SAFE 下的自有窗口 | 脚本化提供方收到的 132/132 组指定请求均为 `max → low → max`，未更换模型或全局思考档位。 |
 
 ## 性能对照
 
@@ -125,6 +126,38 @@ V1–V20 是本分支的开发阶段，不是上游的 npm 版本号。分析文
 
 连续读取的中位耗时比**分步低 33.92%**，比**手写循环低 30.43%**。两组对照均使用相同读取器，但每次调用只允许滚动一轮，不是对比上游原版。Edge 第三轮在连续读取发出滚轮之前中断，未返回文字；未配对的手写循环（7,195 ms）也未纳入。另一个经过调试的 Chrome 中文模拟岗位样例，20 张卡片 80/80 个字段正确，耗时 6,835 ms，不能代表真实招聘网站的准确率。[测试](test/live/visual-list.live.ts) · [用法与边界](docs/computer-resources.md#continuous-visual-lists-windows-fast-trial)
 
+### V21：只给一次简单决策降低推理档位
+
+如果读图后确实需要模型单独做一次简单判断，规划阶段可以在读图时声明下一步工具。只给紧接着的一次合格请求使用 `low`，后续正常请求沿用原档位。不换模型，也不额外发起复核请求。步骤已经明确时仍优先用一次本地脚本完成。
+
+真实 Pi RPC、临时 Chrome 和 Edge 配合**本机脚本化提供方**，测试 Chat Completions、Responses 及带配置更新的 Responses。共 228 个回合、612 次 HTTP 请求，132 个已启用且符合降档条件的用例都观察到 `max → low → max`。72 个正例包括 12 次可信的单次点击；60 个反例没有点击。其余 96 个回合保持原档。
+
+| 同区域扫描，每格 18 次 | 关闭降档 | 开启降档 |
+| --- | ---: | ---: |
+| 带截图，RPC 整轮中位耗时 | 759.5 ms | 758.0 ms |
+| 只传画面元数据，RPC 整轮中位耗时 | 711 ms | 718 ms |
+| 每次扫描请求数 | 3 | 3 |
+
+**这验证的是调度，不是云模型提速。** 带图时每个会话读取 15 张图，51 次请求累计带了 390 个内联图片块。6 个会话的 JSON 请求体合计 78,849,063 字节，只传元数据为 9,421,263 字节，相差 8.37 倍。脚本预先知道布局，真实视觉决策不能直接省掉截图。[测试](test/live/pace.live.ts) · [适用范围和限制](docs/computer-resources.md#one-step-reasoning-pace-windows-fast-trial)
+
+<details>
+<summary>用 PowerShell 复测一组 V21</summary>
+
+完成安装后，使用独立的 PowerShell、空闲的 Windows 桌面及已安装的 Chrome 或 Edge。实测使用 npm 安装的 Pi 1.10.0。仅运行本机测试页，不使用个人页面。每组都包含降档开启和关闭。分别设置 `LIVE_PACE_WIRE` 为 `completions`、`responses` 或 `update`，`LIVE_PACE_IMAGES` 为 `1` 或 `0`，`LIVE_PACE_EDGE` 为 `1`（Edge）或 `0`（Chrome）。遇到人工接管立即停止。
+
+```powershell
+$env:PI_QUICK_CLI = Join-Path (npm.cmd root -g) '@earendil-works/pi-coding-agent/dist/bundle/cli.js'
+$env:LIVE_MACHINE = 'local'
+$env:LIVE_PACE = '1'
+$env:LIVE_PACE_FULL = '1'
+$env:LIVE_PACE_WIRE = 'update'
+$env:LIVE_PACE_IMAGES = '1'
+$env:LIVE_PACE_EDGE = '0'
+npm.cmd run test:live -- test/live/pace.live.ts --maxWorkers=1 --bail=1 --reporter=verbose
+```
+
+</details>
+
 ### 连续阅读三条详情：把模型往返和本地执行分开
 
 真实 Pi RPC、Codemode、临时 Chrome 和本机 OCR，**模型提供方为脚本化响应**。三种策略各 3 轮，轮换顺序，9/9 个任务、27/27 次可信点击及对应完成事件均核验通过。三组都使用 V14，区别在于怎样组织调用。
@@ -162,5 +195,6 @@ pi.cmd --no-session --no-extensions -e builtin:tool-search -e builtin:codemode -
 - 流式预检**默认关闭**。只在可信会话中使用非敏感测试数据，在上述启动命令之前设置 `$env:PI_COMPUTER_USE_STREAM = '1'`。对已授权图像的本机 OCR 可能在工具最终审批**之前**启动，但不提前执行输入或返回识别结果。不希望提前处理图像就不要开启。
 - 工作流**默认关闭**。在 SAFE 下做独立试验时，启动前设置 `$env:PI_COMPUTER_USE_WORKFLOW = '1'`。每次运行均须有本次授权。模板仅适用于当前会话、原窗口和原文档，不是通用宏录制器，也不授权任何敏感操作。
 - 连续读取**默认关闭**。启动前设置 `$env:PI_COMPUTER_USE_LIST = '1'` 才能使用 `computer_scan.list`。不会点击、打字或打开详情。已有原生窗口的滚动还需要用户单独指定一次性的区域和向下滚动预算；这部分权限逻辑用模拟驱动验证，未在个人账号上实测。
+- [单次推理降档](docs/computer-resources.md#one-step-reasoning-pace-windows-fast-trial)可在空闲时用 `/computer-pace status`、`/computer-pace on` 和 `/computer-pace off` 查看或切换。仅匹配的开发配置默认开启。`PI_COMPUTER_USE_PACE=0` 可在启动时移除该选项。
 - 对于可信的本地开发目录，[可选的开发配置](docs/computer-resources.md#local-development-profile-and-idle-reload)支持通过类型检查后在空闲时重载。`/skydive status` 查看已加载的代码指纹、功能开关和监视状态。
-- 本地 `npm run typecheck` 和 **64 个相关测试文件的 1,543 项单测**通过。V20 的 Edge 真机检查只完成了一部分。这不是全仓 CI 或全部软件兼容性证明。Windows 原生后台坐标点击仍可能返回 `unknown`，不能把浏览器成功当作该问题已解决。
+- 本地 `npm run typecheck` 和 **65 个相关测试文件的 1,702 项单测**通过。V18 的 Chrome 原回归两次在计划发出前记录到意外鼠标移动，无输入调用的对照也能复现。将浏览器启动页与测试页分开后，6 个用例均通过。V20 的 Edge 真机检查只完成了一部分。这不是全仓 CI 或全部软件兼容性证明。Windows 原生后台坐标点击仍可能返回 `unknown`，不能把浏览器成功当作该问题已解决。

@@ -7,6 +7,7 @@ import { draftParameters } from "./verified-draft.ts";
 import { outputParameters } from "./output-watch.ts";
 import { visionParameters } from "./visual-shape.ts";
 import { scanParameters } from "./visual-scan.ts";
+import { paceContext } from "./computer-pace.ts";
 import { listSpec } from "./visual-list.ts";
 import { senseParameters } from "./visual-sense.ts";
 import { scanPreflight, clickPreflight } from "./stream-plan.ts";
@@ -737,6 +738,7 @@ export function registerComputerTools(pi: ExtensionAPI, resources: ComputerResou
       ...(resources.lists?{list:Type.Optional(listSpec)}:{}),...(resources.stream?{preflight:Type.Optional(scanPreflight)}:{})},
       {additionalProperties:false,description:"Use exactly one scan mode. If offered, preflight:{id} only with regions on an explicit sensor image; no preview, list or timeout override."}):scanParameters,
     async execute(_id,params,signal,_update,ctx) {
+      if(resources.pace)resources.pace.execute(_id,"computer_scan",params,paceContext(ctx));
       if("list" in params){
         try {
           if(resources.stream?.bound(_id))throw Error("No mixed preflight");
@@ -848,6 +850,7 @@ export function registerComputerTools(pi: ExtensionAPI, resources: ComputerResou
     description: "Inspect a bounded part of the current raw image. Without find: distinctive shape candidates. With find: local Windows OCR plus a text/position query or a magnifier next to a recognized label. No input. A unique low-risk result may include semantic.when for a separate guarded computer_flow run. Never assume OCR authorizes an action.",
     async execute(_id, params, signal, _update, ctx) {
       try {
+        if(resources.pace)resources.pace.execute(_id,"computer_vision",params,paceContext(ctx));
         const r = await resources.vision(params, ctx.cwd, signal);
         const rows = r.candidates.map(c => `${c.x},${c.y} ${c.width}x${c.height} ${c.fill} ink=${c.ink_percent}% ${c.distinctive ? "distinctive" : "ambiguous"}`);
         const text = r.semantic ? `Semantic vision: ${r.semantic.verdict} in ${r.elapsed_ms} ms. Image pixels only; nothing sent. ` +
@@ -912,6 +915,7 @@ export function registerComputerTools(pi: ExtensionAPI, resources: ComputerResou
       {additionalProperties:false}):clickParameters, names), annotations: inputAnnotations,
     ...rendered("computer_click"),
     async execute(_id, params, signal, _update, ctx) {
+      if(resources.pace)resources.pace.execute(_id,"computer_click",params,paceContext(ctx));
       if("preflight" in params || resources.stream?.bound(_id))return actionResult(await computerAction(resources,params.window,"click",
         ()=>resources.address(params.window),address=>resources.stagedClick(_id,params,address,clickPlan(params),ctx.cwd,signal)));
       return input(params.window, "click", () => clickPlan(params), ctx.cwd, signal);

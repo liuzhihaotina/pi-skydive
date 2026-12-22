@@ -431,6 +431,7 @@ export class ComputerResources {
   }
   private sensing?:Sensing;
   stream?:PlanningStream;
+  pace?:import("./computer-pace.ts").ComputerPace;
   private readonly streamImages=new WeakSet<AbortController>();
   private requestIndex=0;
   private providerWait?:number;
@@ -474,7 +475,7 @@ export class ComputerResources {
   }
   cancelFlows(clear = false) {
     this.flowEpoch++; // Invalidate a start still resolving the observation's owner.
-    this.stream?.discard();this.lists?.clear();
+    this.stream?.discard();this.lists?.clear();this.pace?.interrupt();
     this.local?.cancelPopups();
     this.recognizing?.abort(); this.pins.clear(); this.ink.close();
     for (const draft of this.drafts.values()) draft.abort();
@@ -1480,6 +1481,30 @@ export class ComputerResources {
       }
     }
     return result;
+  }
+
+  /** Bind a possible low-effort follow-up only to a live, explicitly shown
+   * image. The closure keeps identifiers, never pixels or window text. */
+  paceSource(window:string,view:ComputerResult["details"],next:import("./computer-pace.ts").NextStep){
+    const s=this.local,ref=view.window_ref,epoch=this.flowEpoch;
+    if(!s || !ref || this.getMode()!=="safe" || !s.desktopActivity?.active || view.status!=="observed" ||
+       view.popup_hint || this.remoteWindow(ref) || this.needsRead.has(ref))return;
+    const page=!!view.page_frame,id=page?view.page_frame!.id:view.observation_id,sensor=view.sense?.id;
+    if(!id || (!page && (view.granularity!=="image" || view.captured?.ui || !view.captured?.image)))return;
+    if(next.action==="click" && (!page || !sensor || !this.stream))return;
+    if(next.action==="list" && (!this.lists || (next.max_scrolls===0 && next.detents!==undefined)))return;
+    if(sensor && (next.action==="locate" || next.action==="list" || !this.stream || view.sense?.stale || view.sense?.state!=="watching"))return;
+    const observation=page?"frame:"+id:this.shorten(computerSource("observation",id));
+    const valid=()=>{
+      if(this.local!==s || epoch!==this.flowEpoch || this.getMode()!=="safe" || !s.desktopActivity?.active || s.desktopStopped ||
+         this.needsRead.has(ref) || !s.quickTargets().some(t=>t.ref===ref && t.kind===(page?"page":"window")))return false;
+      if(sensor){
+        const w=this.sensing;
+        if(!w || w.origin!==id || w.ref!==ref || w.observer.id!==sensor || !w.observer.baseline || w.job.signal.aborted || w.checking || !w.valid())return false;
+      }else if(this.routes.has(ref) || this.flows.busy(ref) || this.drafts.has(ref))return false;
+      return page?this.visualFrames.get(id)?.window===ref:this.snapshots.get(id)?.displayedImage===true && s.holdsObservation(ref,id);
+    };
+    return {window,observation,sensor,valid};
   }
 
   /** Resolve explicit image evidence, never a desktop, cached UI tree or an unclaimed window. */

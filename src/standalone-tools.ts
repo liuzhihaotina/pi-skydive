@@ -1,5 +1,6 @@
 import type { JsonValue } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
+import { nextStep,paceContext,type NextStep } from "./computer-pace.ts";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { ComputerResources } from "./computer-resources.ts";
 import { resourceRenderers } from "./computer-renderers.ts";
@@ -25,6 +26,7 @@ export function registerStandaloneTools(pi: ExtensionAPI, resources: ComputerRes
     "Browser: omit views for a page index. computer_search on a browser window gets fresh matching lines; on an observation it searches cached lines. Use dom for context, page-image for pixels, full for native chrome. Prefer a unique page locator, not native keys. Check tabs and the result URL or heading.",
     "For one known low-risk action in a local window you opened, computer_route can choose DOM, UIA or explicitly scoped painted input before committing. Use a named empty textbox for draft or a named button and exact test_id result for click. Existing claimed windows: inspect counts only. Never retry a stopped or uncertain action. /computer-stats reports the last settled computer run.",
     "For known low-risk steps use computer_flow run: current DOM observation for disposable browser pages; current ui/full observation for a session-opened local Windows app (UI Automation wait, fill and button click only, no Enter). For independent work use start then wait, not a status loop. No sensitive actions. Stop on navigation, dialogs or uncertainty.",
+    ...(resources.pace?["Only when a separate visual model decision is already necessary, mark a Safe window image read with next_step:{action:'scan'} for regions or {action:'locate'} for vision. For authorized bounded list or guarded click use the exact declared limits or label. Next response: just one corresponding tool call grounded in this image, or exactly return await tools.computer_scan({...}); with literal JSON (likewise vision/click). Never mark final review, sensitive or ambiguous work. No additional permission. Prefer one script or local flow when sufficient."]:[]),
     ...(resources.workflows?["In Safe mode only, with a new authorization for each run, computer_flow run can learn one successful named Search/Filter/Preview button chain with explicit initial and exact result states on the same status test_id. An optional first browser fill uses an empty Query textbox, and each result must end in the new term. Use workflow:{action:'learn'} with the demonstrated steps and current observation; later workflow:{action:'reuse',window,id,value} alone uses a fresh read and spends that id. Match by window without input or forget with window and id. No Enter, forms, secrets, sending or account actions. Never replay partial results."]:[]),
     "Wheel displacement only: computer_scroll motion_only:true on a claimed Windows point or explicit CSS point on a disposable page after DOM read. Check scroll_motion.verdict, not delivery. Read again before more input. Never retry unconfirmed input. On desktop takeover stop and wait for the human to resume.",
     "For a change-sensitive planning pause on a local session-owned window only, computer_read with views [image, sense] or [page-image, sense] monitors locally until a fresh read, one guarded input, stop, expiry or turn end. No pixel streaming. Use computer_sense for a color cue or the event journal. A change invalidates the old plan even on return; re-read. No implicit permission to act.",
@@ -45,6 +47,7 @@ export function registerStandaloneTools(pi: ExtensionAPI, resources: ComputerRes
       (resources.fast ? " For controlled browsers omit views for a fast page index; use dom for full page context. Add sense to image or page-image only on a session-opened local window for a short change monitor during planning." : ""),
     parameters: Type.Object({
       path: Type.String({ description: computerPathHelp(STANDALONE_TOOL_NAMES) }),
+      ...(resources.pace?{next_step:Type.Optional(nextStep)}:{}),
       views: Type.Optional(Type.Array(Type.String(), { description: (resources.fast ? "Controlled browser default: page index. Explicit full reads native browser controls. Exception to use alone: pair image or page-image with sense to guard a planning pause on an eligible window.\n" : "") + computerViewsHelp(STANDALONE_TOOL_NAMES) })),
       offset: Type.Optional(Type.Integer({ description: "First text line of a stored observation, from 1; negative counts from the end." })),
       limit: Type.Optional(Type.Integer({ minimum: 0, description: "Maximum text lines from offset." })),
@@ -66,6 +69,19 @@ export function registerStandaloneTools(pi: ExtensionAPI, resources: ComputerRes
           details: { source: GUIDE, startLine: start + 1, endLine: end, totalLines: lines.length } };
       }
       const read = await readComputer(resources, params.path, ctx.cwd, params, false, signal);
+      const hint=("next_step" in params?params.next_step:undefined) as NextStep|undefined;
+      const view=read.details.computer;
+      if(hint && resources.pace?.on && view && !read.isError && !signal?.aborted && params.offset===undefined && params.limit===undefined &&
+        (params.views?.includes("image") || params.views?.includes("page-image")) && read.canonical.some(b=>b.type==="image")){
+        const source=resources.paceSource(params.path,view,hint);
+        if(resources.pace.offer(_id,hint,source,paceContext(ctx))){
+          const reminder="Pace: one "+hint.action+" on this observation only. No other steps. Confirm any effect independently.";
+          const seen=new Set<object>();
+          for(const parts of [read.content,read.canonical]){
+            const line=parts.find(b=>b.type==="text");if(line && !seen.has(line)){line.text+="\n"+reminder;seen.add(line);}
+          }
+        }
+      }
       const note = read.canonical.find(block => block.type === "text")?.text ?? "";
       const images = read.canonical.filter(block => block.type === "image").map(({ data, mimeType }) => ({ type: "image" as const, data, mimeType }));
       const [first] = images;
