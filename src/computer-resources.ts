@@ -485,6 +485,13 @@ export class ComputerResources {
       ...(monitor?[this.releaseSense(monitor,true)]:[])]).then(() => {});
   }
 
+  /** A runtime reload tears down all owned sessions, not just tool registrations. */
+  reloadBusy(){
+    return !!(this.sensing || this.recognizing || this.routes.size || this.drafts.size || this.lists?.armed ||
+      this.opening.size || this.starting.size || this.machines.size || this.closingSessions.size || this.sandboxes.size ||
+      this.unconfirmedAgentCleanup || this.local?.reloadBusy() || this.pendingWork().length);
+  }
+
   /** Current resources, not the native runtime itself, hold the agent awake. */
   pendingWork() {
     const sessions = new Set([this.local, ...[...this.machines.values()].map(item => item.session),

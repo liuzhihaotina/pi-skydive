@@ -517,7 +517,7 @@ function nativeBlocks(body: string, result: ComputerResult | undefined, uiOnly: 
  * this plugin API version leaves it false, so the caller can offer the standalone tools instead.
  */
 export async function registerComputerProvider(pi: ExtensionAPI, getSession: (cwd: string) => Promise<ComputerSession>,
-  closeSession: () => Promise<ComputerResult>, openSandbox?: SandboxFactory, connectMachine?: MachineFactory, getMode?: () => ComputerMode,
+  closeSession: () => Promise<ComputerResult>, openSandbox?: SandboxFactory, connectMachine?: MachineFactory, getMode?: () => ComputerMode, fast?:boolean,
 ): Promise<{ readonly resources: ComputerResources; readonly guide: string; readonly attached: () => boolean;
   readonly registerCapabilities: (tools: readonly string[], namespace: { name: string; description: string }) => void }> {
   const accepted = new Set<string>();
@@ -525,7 +525,7 @@ export async function registerComputerProvider(pi: ExtensionAPI, getSession: (cw
   connectAgentDocumentation(pi, [{ id: "computer", description: "Windows app windows, displays and browser pages: look with read and search, act with the computer_* tools",
     markdown: fillToolNames(guide, IDE_TOOL_NAMES),
     triggers: ["read", "search"].map(tool => ({ tool, resourcePrefixes: ["computer:"] })) }]);
-  const resources = new ComputerResources(getSession, closeSession, openSandbox, connectMachine, getMode);
+  const resources = new ComputerResources(getSession, closeSession, openSandbox, connectMachine, getMode, fast);
   pi.events.on("agent:pending-work", (value: unknown) => {
     if (!value || typeof value !== "object") return;
     const request = value as { version?: unknown; add?: unknown };

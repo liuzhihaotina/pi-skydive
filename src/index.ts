@@ -24,13 +24,16 @@ import { machineFactory, sandboxFactory } from "./machine.ts";
 import { HumanStop } from "./human-stop.ts";
 import { registerComputerSettingsCommand } from "./computer-settings.ts";
 import { PreferencesController } from "./preferences-controller.ts";
-import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { getAgentDir, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { devProfile,devFeatures,registerDevRuntime } from "./dev-runtime.ts";
 
 /**
  * Register native computer resources with ordinary IDE tools when Pi Agent IDE accepts them, otherwise as
  * deferred computer_* tools.
  */
 export default async function computerUse(pi: ExtensionAPI): Promise<void> {
+  const profile=await devProfile(getAgentDir());
+  const features=devFeatures(profile);
   let overviewKernel: "lanczos3" | "bilinear" = "lanczos3";
   const images = new CuaImageSettings(() => overviewKernel);
   const visuals = new VisualSettings();
@@ -65,7 +68,7 @@ export default async function computerUse(pi: ExtensionAPI): Promise<void> {
       const escapeStop = await scopedEscapeStop();
       if (escapeStop !== undefined) config.escapeStop = escapeStop;
       const driver = new McpDriver(config, undefined, visuals, humanStop, sessionLabel);
-      if (process.env.PI_COMPUTER_USE_FAST === "1") driver.enableTakeover();
+      if (features.fast) driver.enableTakeover();
       overviewKernel = driver.overviewKernel ?? "lanczos3";
       session = new ComputerSession(driver, getMode, () => images.settings(), undefined,
         driver.platform === "windows" ? (options, signal) => WebBrowser.launch({ ...options, interop: config.interop }, signal) : undefined,
@@ -84,21 +87,20 @@ export default async function computerUse(pi: ExtensionAPI): Promise<void> {
     };
     session = undefined;
     return result;
-  }, openSandbox, connectMachine, getMode);
-  let clearQuick:(()=>void)|undefined;
+  }, openSandbox, connectMachine, getMode,features.fast);
+  let clearQuick:ReturnType<typeof registerQuickCommands>|undefined;
   if (provider.resources.fast) {
     const stats=registerComputerStats(pi);
-    if(process.env.PI_COMPUTER_USE_LIST==="1")
+    if(features.list)
       registerListLease(pi,provider.resources.enableLists(),getMode,humanStop,t=>provider.resources.listGrantTarget(t));
-    if(process.env.PI_COMPUTER_USE_WORKFLOW==="1"){
+    if(features.workflow){
       provider.resources.enableWorkflows();
       pi.on("session_start",()=>{provider.resources.workflows?.clear();});
       pi.on("session_tree",()=>provider.resources.revokeInput());
       pi.on("session_shutdown",()=>{provider.resources.workflows?.clear();});
     }
-    const streaming=process.env.PI_COMPUTER_USE_STREAM;
-    if(streaming==="1" || streaming==="serial")
-      registerPlanningStream(pi,provider.resources.enableStream(streaming==="1"?"overlap":"serial",(kind,ms)=>stats.preflight(kind,ms)));
+    if(features.stream!=="off")
+      registerPlanningStream(pi,provider.resources.enableStream(features.stream,(kind,ms)=>stats.preflight(kind,ms)));
     // Count samples wholly inside a provider interval without looking at the request or response.
     pi.on("before_provider_request",()=>{provider.resources.providerWaiting(true);});
     pi.on("message_end",()=>{provider.resources.providerWaiting(false);});
@@ -106,6 +108,8 @@ export default async function computerUse(pi: ExtensionAPI): Promise<void> {
     pi.on("turn_end",()=>{provider.resources.providerWaiting(false);});
     clearQuick=registerQuickCommands(pi,provider.resources,getMode,humanStop,sample=>stats.quick(sample));
   }
+  if(profile)registerDevRuntime(pi,profile,features,()=>!!loading || humanStop.stopped || !!clearQuick?.active() ||
+    !!session?.reloadBusy() || provider.resources.reloadBusy());
   cancelWork = () => {clearQuick?.();return provider.resources.revokeInput();};
   canEnterSafe = () => !provider.resources.hasUnapprovedAgentBrowser();
   // Every extension has loaded by session_start, so an IDE that accepts the provider has done so by now.

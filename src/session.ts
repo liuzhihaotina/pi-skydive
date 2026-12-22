@@ -392,6 +392,13 @@ export class ComputerSession {
   private readonly browsers = new Map<string, WebBrowser>();
   private readonly browserWork = new WeakMap<WebBrowser, { summary: string; startedAt: number }>();
 
+  /** Reload shuts down this driver. Never silently release a claim, close a
+   * browser, discard a recording or reset a desktop while it is in use. */
+  reloadBusy(){
+    return this.desktopStopped || this.hasUnapprovedAgentBrowser() || !!this.desktopActivity?.active || !!this.claims.size ||
+      !!this.browsers.size || !!this.replacedModes.size || !!this.recording || !!this.watches.size || !!this.watchDirs.size;
+  }
+
   /** One item per live browser or attachment, including those on remote machines. */
   pendingBrowsers(): { kind: "computer"; summary: string; state: "open"; wakes: false; startedAt: number }[] {
     return [...new Set(this.browsers.values())].flatMap(browser => {

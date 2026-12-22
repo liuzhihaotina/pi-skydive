@@ -162,4 +162,5 @@ pi.cmd --no-session --no-extensions -e builtin:tool-search -e builtin:codemode -
 - 流式预检**默认关闭**。只在可信会话中使用非敏感测试数据，在上述启动命令之前设置 `$env:PI_COMPUTER_USE_STREAM = '1'`。对已授权图像的本机 OCR 可能在工具最终审批**之前**启动，但不提前执行输入或返回识别结果。不希望提前处理图像就不要开启。
 - 工作流**默认关闭**。在 SAFE 下做独立试验时，启动前设置 `$env:PI_COMPUTER_USE_WORKFLOW = '1'`。每次运行均须有本次授权。模板仅适用于当前会话、原窗口和原文档，不是通用宏录制器，也不授权任何敏感操作。
 - 连续读取**默认关闭**。启动前设置 `$env:PI_COMPUTER_USE_LIST = '1'` 才能使用 `computer_scan.list`。不会点击、打字或打开详情。已有原生窗口的滚动还需要用户单独指定一次性的区域和向下滚动预算；这部分权限逻辑用模拟驱动验证，未在个人账号上实测。
-- 本地 `npm run typecheck` 和 **63 个相关测试文件的 1,527 项单测**通过。V20 的 Edge 真机检查只完成了一部分。这不是全仓 CI 或全部软件兼容性证明。Windows 原生后台坐标点击仍可能返回 `unknown`，不能把浏览器成功当作该问题已解决。
+- 对于可信的本地开发目录，[可选的开发配置](docs/computer-resources.md#local-development-profile-and-idle-reload)支持通过类型检查后在空闲时重载。`/skydive status` 查看已加载的代码指纹、功能开关和监视状态。
+- 本地 `npm run typecheck` 和 **64 个相关测试文件的 1,543 项单测**通过。V20 的 Edge 真机检查只完成了一部分。这不是全仓 CI 或全部软件兼容性证明。Windows 原生后台坐标点击仍可能返回 `unknown`，不能把浏览器成功当作该问题已解决。

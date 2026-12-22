@@ -331,6 +331,20 @@ if (done.outcome !== "verified") throw Error("Inspect without retrying");
 
 Never set `active` on browser pages. The ordinary Windows foreground, ownership and human-stop restrictions apply. A ticket expires in 30 s and is bound to the source, mode, scope and point. The whole scoped area must remain byte-identical on successive samples **and** the final fresh frame. Do not use with moving labels, blinking carets in the region or animations. Any change or ambiguity requires a new read and decision, never a coordinate fallback. Verification only confirms the requested pixels, not that the application's data changed.
 
+#### Local development profile and idle reload
+
+For actively developing this extension, use **one** local package directory in the Pi agent settings instead of the upstream package entry, not both. The package supplies both `src/index.ts` and the `computer-use` skill. Pi does not copy a local package or install its dependencies. Use `defaultTools: ["+codemode"]` to add Codemode to the existing built-in defaults if needed. Keep the original installation for rollback. Only point Pi at code you trust: extensions execute with the current user's permissions.
+
+This opt-in configuration lives in `pi-skydive-dev.json` in the **agent directory**, not in project settings. Replace the example root with the absolute path of the selected checkout:
+
+```json
+{"root":"D:/dev/pi-skydive","watch":true,"list":true,"workflow":true,"stream":"serial"}
+```
+
+The matching root enables the fast trial. `stream` accepts `off`, `serial` (no speculative OCR) or `overlap` (early local recognition of already authorized images). Explicit `PI_COMPUTER_USE_*` feature flags take precedence. This file does not select a desktop mode or grant permission to use a window.
+
+After switching packages, start a new Pi process or issue `/reload` in an idle interactive session. `/skydive status` shows the loaded source fingerprint, path and feature flags. `/skydive pause` and `/skydive resume` control this session's watcher. `/skydive check` checks for pending changes. Edits to source, runtime scripts, skills or the computer guide are debounced and must pass local TypeScript checking before automatic reload. Reload waits for idle, an empty interactive editor and queue, and no active computer session resources such as claims, browsers, watches, sandbox, shortcuts or an emergency stop. In TUI and RPC the update uses Pi's full resource reload, not live replacement inside a running action. Extension-local state may reset. Print and JSON sessions do not watch files. No Git pulls, package installs or model requests are part of this watcher. Settings, dependencies, native binaries and the profile itself require manual maintenance. A successful typecheck does not guarantee runtime correctness. A newly launched process reads the current files directly, so do not restart midway through a broken edit.
+
 #### Continuous visual lists (Windows fast trial)
 
 **Off by default.** `PI_COMPUTER_USE_FAST=1` and `PI_COMPUTER_USE_LIST=1` add `list` to `computer_scan`. Use it for a previously understood, non-sensitive list with constant row pitch. It does not enter a search term, open detail panels, click, type, log in or perform account actions. List text is untrusted OCR, never input authority. It cannot read hidden text, guarantee OCR accuracy or identify two distinct records with identical visible fields.

@@ -132,5 +132,5 @@ export function registerQuickCommands(pi:ExtensionAPI,resources:QuickPort,mode:(
       (status!=="verified"?` ${cancelled}`:!holder?" Quick: off.":""),status!=="verified");
     return {action:"handled"};
   });
-  return clear;
+  return Object.assign(clear,{active:()=>!!busy || (!!holder && now()<holder.until)});
 }
