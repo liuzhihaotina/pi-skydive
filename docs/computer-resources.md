@@ -44,6 +44,24 @@ Native locators run over the UI Automation tree:
 - `getByTestId` — UIA AutomationId.
 - `.filter()`, `.nth()`, `.first()`, `.last()`, `.and()`, `.or()` and chaining work as in Playwright. CSS and XPath refuse.
 
+### Direct user shortcuts (Windows fast trial)
+
+Shortcuts are off by default. They run in Pi's user input handler, **not** in a tool callable by the model. They do not expand Safe mode, attach to an existing browser or send a request to a provider. Enable them only in a trusted session. With a session-owned, claimed window already open, type `/computer-quick on` in Pi. If several windows are eligible, give an explicit address, e.g. `/computer-quick on computer:testlist 205 187` (using a name already assigned to the window). Omit both coordinates to use the centre. Coordinates are page CSS pixels on a disposable browser, or image pixels at a maximum long edge of 1280 on native Windows. `/computer-quick status` shows the mode; `/computer-quick off` clears it.
+
+Send each command as one message, with no quotes, attachments or additional instructions:
+
+| English | Simplified Chinese | Local action |
+| --- | --- | --- |
+| `scroll down`, `scroll up` | `往下滚动`, `往上滚动` | One wheel request: 200 CSS pixels on a supported page or two Windows detents. |
+| `a little more` | `再滚一点` | Half the request, in the most recently verified scroll direction on the same binding, within 15 seconds. `再往下一点` and `再往上一点` specify the direction explicitly. |
+| `previous tab`, `next tab` | `上一个标签页`, `切换到下一个标签页` | Adjacent tab in the disposable browser's tab list, without wrapping. |
+| `zoom in`, `zoom out`, `reset zoom` | `放大页面`, `缩小页面`, `还原页面缩放` | Temporary Chromium viewport magnification, 100–200% in 25-point steps. This is not persistent browser zoom. Restore 100% before scrolling. |
+| `open calculator` | `打开计算器` | One attempt to launch the installed Windows Calculator package, then turn shortcuts off. No arguments or arbitrary programs. If there is no eligible window, only this command is available. |
+
+The binding expires after 120 seconds of inactivity. Unrecognized text continues to Pi and ends the binding. An accepted command **never** falls back to the model, even after a refusal, timeout or uncertain result. A failed operation ends the binding. Only idle interactive messages or RPC prompts from the same mode as activation qualify. Extension messages, attached images and mid-run steering are not shortcut inputs. Other installed input handlers can transform user text before this extension sees it; use the single-extension trial for predictable routing.
+
+The browser path uses local geometry, a bound scroll container, stable offsets and a native title check, not full screenshots or the page's text. It requires an unambiguous, visible disposable HTTP(S) page with no modal, popup, iframe or ambiguous tab title. A document change, changed scroll position, replaced pane, unsupported caption or an unconfirmed result stops the operation. Native scrolling acquires fresh image evidence and uses the wheel check below. These are navigation shortcuts, not evidence that an application task has completed. Do not use them to bypass permissions or for sending, sign-in, payments, deletion, or other state-changing workflows. Only the user may resume after a human stop. `/computer-stats` reports shortcut timing and visible provider request events separately from model runs.
+
 ### Wheel motion and human takeover (fast trial)
 
 `computer_scroll` on a native window or viewport compares the original pixels near a coordinate wheel event with the settled successor. Use one axis at a time. `scroll_motion` is separate from `outcome` (transport) and `application_effect` (still `unverified`). A `matched` verdict means nearby content shifted consistently in the requested direction. The positive `displacement_px` is an estimate in the indicated image space, not a count of rows or proof that a particular record was reached. `opposite` and `unconfirmed` mean stop and inspect, not “send it again”. An application may consume the wheel at a boundary without moving. Flat backgrounds, unrelated animations, repeating rows, excessive movement or stale frames may yield no usable evidence.

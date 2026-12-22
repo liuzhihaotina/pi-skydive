@@ -12,6 +12,7 @@ import { createUiResource, projectUi, resolveUi, annotateUi, validateUiCapture, 
 import { isSemanticAction, semanticReceipt } from "./semantic-actions.ts";
 import { isPointerMove, pointerReceipt } from "./pointer-actions.ts";
 import { isCoordinateScroll, scrollReceipt } from "./scroll-actions.ts";
+import type { QuickPageRequest, QuickPageResult } from "./quick-commands.ts";
 import { validWindowStatus, windowRestoreStatus } from "./window-restore.ts";
 import { validWindowControlState, windowManagementStatus, type WindowManagementCommand } from "./window-management.ts";
 import { nativeInput, requestedInputTime, validateInput, type InputCommand, type InputStep } from "./complete-input.ts";
@@ -118,6 +119,7 @@ export interface Driver {
   /** The human has stopped further input on this desktop. */
   readonly inputStopped?: boolean;
   readonly takeover?: import("./desktop-takeover.ts").DesktopTakeover;
+  browserCaption?(target:WindowTarget,identity:string,title:string,tabs:number):Promise<boolean>;
   /** The name other agents see on a window this session holds. */
   holder?(): string;
   /** Human-only native presentation, owned by this driver and never an input route. */
@@ -270,7 +272,7 @@ interface Observation { texts?: Map<string, string>; id: string; tokens: Set<str
 interface WindowState { id: string; nativeId: string; kind: "restore" | "management" }
 /** The unannotated pixels of a window's latest capture with pixels, kept as the baseline of its next pixel comparison. */
 export interface WindowFrame { observation_id: string; png: Buffer; size: { maxLongEdge: number; scale: number } }
-interface WindowEntry { ref: string; target: WindowTarget; identity: string; owned: boolean; pendingApproval?: boolean; attachingApproval?: boolean; observation?: Observation;
+interface WindowEntry { ref: string; target: WindowTarget; identity: string; owned: boolean; disposable?:boolean; pendingApproval?: boolean; attachingApproval?: boolean; observation?: Observation;
   desktopCaption?: { epoch: number; title?: string; app?: string };
   visualBounds?: ScreenRect;
   /** Size of the window's latest image capture: points of typed input are in its pixels. Outlives the observation. */
@@ -309,6 +311,8 @@ const WEB_SNAPSHOT_LIMIT = 400_000;
 /** Longest native element text retained for element:text reads; the walk shows 1024 characters per element. */
 const ELEMENT_TEXT_LIMIT = 200_000;
 const appName = (name: string) => name.trim().toLowerCase().replace(/^windows\s+/, "").replace(/\.exe$/, "");
+const calculatorWindow=(w:Record<string,unknown>)=>/^(?:calculator(?:app)?(?:\.exe)?|calc\.exe|计算器|計算機)$/i.test(String(w.app_name)) ||
+  /^(?:Calculator|计算器|計算機)$/i.test(String(w.title));
 /** File name of a Win32 launch path without directory and extension; packaged shell:appsFolder paths have none. */
 const executableName = (path: string) => /^shell:/i.test(path) ? "" : appName(path.split(/[\\/]/).pop() ?? "");
 
@@ -766,6 +770,7 @@ export class ComputerSession {
         if (!entry) throw Error("The browser window lifetime could not be established.");
         if (unapproved && this.getMode() !== "yolo") throw new Error("Mode changed while the unapproved browser was starting.");
         entry.owned = true;
+        entry.disposable=!options.profile && !options.attach;
         if (approval) { entry.pendingApproval = true; entry.web = undefined; }
         // A window this agent opened is its own: other agents' input into it is refused.
         await this.claimOpened(entry, signal);
@@ -894,12 +899,41 @@ export class ComputerSession {
     });
   }
 
+  /** The local input shortcut is not an executable or arbitrary app launcher. Match
+   * the Windows package identity, not an app with a similar display name. */
+  quickCalculator(signal:AbortSignal):Promise<ComputerResult> {
+    const cycle=this.inputCycle;
+    return this.queue(async()=>{
+      const live=()=>this.guardsDesktop && this.platform==="windows" && !this.scope.launchedOnly && !this.driver.sourceDomain &&
+        !this.driver.inputStopped && !signal.aborted && this.inputCycle===cycle && !!this.driver.windowClaims;
+      const no=()=>this.result("refused","No unique installed Calculator or a calculator is already open. No launch.");
+      if(!live())return no();
+      const aumid="Microsoft.WindowsCalculator_8wekyb3d8bbwe!App";
+      const path=`shell:AppsFolder\\${aumid}`.toLowerCase();
+      let sent=false;
+      try {
+        const state=await this.state("list_apps",{},signal);
+        const apps=Array.isArray(state.apps)?(state.apps as App[]).filter(a=>a.launch_path?.toLowerCase()===path):[];
+        if(apps.length!==1 || !live())return no();
+        const result=await this.launchNew(apps[0],()=>{
+          if(!live())throw Error("Authorization expired");
+          sent=true;return this.state("launch_app",{aumid},signal);
+        },signal,()=>{},true,true);
+        if(live() && result.details.status==="observed" && result.details.window_ref && this.canFlowNative(result.details.window_ref,true))return result;
+      }catch{ /* Do not expose the installed app list or guess the result of a timed out launch. */ }
+      return sent?this.result("unknown","Calculator launch not confirmed. Do not repeat."):no();
+    });
+  }
+
   /** Launch with native arguments and bind the one new window of that process or app; called inside the queue. */
-  private launchNew(selected: { name: string }, start: () => Promise<Record<string, unknown>>, signal: AbortSignal | undefined, dispatch: () => void, fastInitial = false): Promise<ComputerResult> {
+  private launchNew(selected: { name: string }, start: () => Promise<Record<string, unknown>>, signal: AbortSignal | undefined, dispatch: () => void, fastInitial = false, calculatorOnly = false): Promise<ComputerResult> {
     // A new window takes the foreground, so a launch waits for this session's input turn on a shared desktop.
     return this.leased(signal, async () => {
       const before = new Set<string>();
-      for (const native of await this.list(signal)) before.add(`${native.pid}:${native.window_id}`);
+      for (const native of await this.list(signal)) {
+        if(calculatorOnly && calculatorWindow(native))return this.result("refused","Calculator is already open. Nothing launched.");
+        before.add(`${native.pid}:${native.window_id}`);
+      }
       if (signal?.aborted) return this.result("refused", "Cancelled before launch dispatch.");
       dispatch();
       const launched = await start();
@@ -915,6 +949,7 @@ export class ComputerSession {
             const item = window as WindowTarget;
             return item.pid === native.pid && item.window_id === native.window_id;
           });
+          if (calculatorOnly && (!calculatorWindow(native) || (native.pid!==pid && !reported)))continue;
           if (native.pid !== pid && appName(String(native.app_name ?? "")) !== appName(selected.name) && !reported) continue;
           // Treat baseline addresses as existing even if a handle is recycled during launch: fail closed.
           if (before.has(`${native.pid}:${native.window_id}`)) continue;
@@ -948,6 +983,13 @@ export class ComputerSession {
         this.launched.add(pid as number);
       // A window this agent opened is its own: other agents' input into it is refused.
       await this.claimOpened(entry, signal);
+      if(calculatorOnly) {
+        // A local launch needs an independent visible-window check, not a picture
+        // of the calculator's potentially private history or a keypress.
+        if(!signal?.aborted && this.canFlowNative(entry.ref,true) && await this.driver.flowWindowReady?.(entry.target,entry.identity) &&
+           await this.current(entry.ref)===entry && !signal?.aborted)return this.result("observed","New Calculator window verified.",undefined,{...this.addressed(entry),opened:true});
+        return this.result("unknown","No verified Calculator window. Do not relaunch.");
+      }
       // A native empty drawing surface can otherwise spend the entire UI walk budget
       // returning no controls. Only positive, independent proof changes the first view.
       const deadline = AbortSignal.timeout(1500);
@@ -1888,6 +1930,49 @@ export class ComputerSession {
       try {
         return await this.popups.run(request, this.driver, allowed, this.claims, signal);
       } finally { if (input) this.nativeInputsInFlight--; }
+    });
+  }
+
+  /** Eligibility is intentionally narrower than general computer tools, including in YOLO. */
+  quickTargets():{ref:string;kind:"page"|"window"}[] {
+    if(!this.guardsDesktop || !this.driver.windowClaims || this.driver.sourceDomain || this.scope.launchedOnly || this.driver.inputStopped)return [];
+    return [...this.entries.values()].filter(e=>e.owned && this.claims.has(e.target.window_id) &&
+      (e.web ? e.disposable && this.canReadPageFrame(e.ref) : this.canFlowNative(e.ref,true)))
+      .map(e=>({ref:e.ref,kind:e.web?"page":"window"}));
+  }
+  quickNativeReady(ref:string,signal:AbortSignal):Promise<boolean> {
+    const cycle=this.inputCycle;
+    return this.queue<boolean>(async()=>{
+      const e=await this.current(ref);
+      return !!e && !signal.aborted && this.canFlowNative(ref,true) && !!await this.driver.flowWindowReady?.(e.target,e.identity) &&
+        await this.undisturbed(e,cycle) && !signal.aborted;
+    });
+  }
+  private quickCaption?:{ref:string;proof:string;title:string;tabs:number};
+  clearQuick(){this.quickCaption=undefined;}
+  quickPage(ref:string,request:QuickPageRequest,signal:AbortSignal):Promise<QuickPageResult> {
+    const cycle=this.inputCycle;
+    return this.queue<QuickPageResult>(async()=>{
+      const entry=await this.current(ref);
+      const eligible=()=>!signal.aborted && cycle===this.inputCycle && this.quickTargets().some(t=>t.ref===ref && t.kind==="page");
+      const previous=this.quickCaption;this.quickCaption=undefined;
+      if(!entry?.web || !eligible() || !this.driver.browserCaption)return {status:"refused"};
+      if(request.action!=="bind" && (previous?.ref!==ref || previous.proof!==request.proof ||
+          !await this.driver.browserCaption(entry.target,entry.identity,previous.title,previous.tabs)))return {status:"refused"};
+      if(!eligible() || !await this.undisturbed(entry,cycle) || !eligible())return {status:"refused"};
+      entry.dom=undefined;entry.observation=undefined;entry.detail=undefined;entry.frame=undefined;entry.windowState=undefined;
+      const result=await entry.web.request<QuickPageResult>("quick",request,signal,4200);
+      if(!eligible() || !await this.undisturbed(entry,cycle) || !eligible())return {status:"unknown"};
+      if(result?.status==="refused")return {status:"refused"};
+      if(result?.status!=="verified" || typeof result.proof!=="string" || !/^[a-f0-9-]{36}$/.test(result.proof) ||
+         result.proof===request.proof)return {status:"unknown"};
+      const unit=request.action==="bind"?undefined:request.action==="up" || request.action==="down"?"css-px":
+        request.action==="previous" || request.action==="next"?"tab":"percent";
+      if(result.unit!==unit || (unit && (!Number.isSafeInteger(result.amount) || result.amount!<=0)))return {status:"unknown"};
+      if(!result.caption || !result.tabs || !await this.driver.browserCaption(entry.target,entry.identity,result.caption,result.tabs) || !eligible())
+        return {status:request.action==="bind"?"refused":"unknown"};
+      this.quickCaption={ref,proof:result.proof,title:result.caption,tabs:result.tabs};
+      return {status:"verified",proof:result.proof,unit,amount:result.amount};
     });
   }
 

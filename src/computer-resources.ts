@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { routeRequest, runRoute, type RouteReceipt } from "./window-route.ts";
 import { parseComputerAddress, computerSource, displaySource, viewportSource, ADDRESS_KINDS, NAME, type ComputerAddress } from "./computer-address.ts";
@@ -7,6 +7,7 @@ import { FULL_RESOLUTION } from "./cua-image-settings.ts";
 import { WATCH_DEFAULTS } from "./watch.ts";
 import type { PixelBox, PixelFrame } from "./pixel-diff.ts";
 import { scrollMotion, type ScrollMotion, type WheelIntent } from "./scroll-motion.ts";
+import type { QuickAction, QuickBinding, QuickPageRequest, QuickPageResult, QuickPoint, QuickResult } from "./quick-commands.ts";
 import { isDeepStrictEqual } from "node:util";
 import { shellDesktop } from "./shell-desktop.ts";
 import { ShortAddresses, SHORT_REFERENCE } from "./short-addresses.ts";
@@ -623,7 +624,7 @@ export class ComputerResources {
   /** The owner of a window, or of one machine's display. */
   private async route(cwd: string, target: ObservationTarget, signal?: AbortSignal): Promise<Owner> {
     if (target.window_ref !== undefined) {
-      const reservation = this.routes.get(target.window_ref);
+      const reservation = this.routes.get(target.window_ref) ?? this.routes.get("*quick*");
       if ((reservation && this.routeOwner.getStore()!==reservation) || this.flows.busy(target.window_ref) || this.drafts.has(target.window_ref))
         throw new ComputerRequestError("This window is running a window flow. Wait or cancel it before using the window.");
       return this.owner(cwd, session => session.hasWindow(target.window_ref), "Unknown or closed window reference. Search computer:machine/<name>/windows again.");
@@ -1503,6 +1504,104 @@ export class ComputerResources {
     if (!await local.visualSourceCurrent(window)) throw new ComputerRequestError("Window lifetime changed during discovery.");
     check();
     return { ...result, elapsed_ms:Math.round(performance.now()-started) };
+  }
+
+  clearQuick(){this.local?.clearQuick();}
+
+  /** The input event does not start an agent run. Give each direct request a
+   * separate desktop activity and spend its observations even on early exits. */
+  private async quickScope<T>(cwd:string,signal:AbortSignal,work:(s:ComputerSession,cancel:AbortSignal)=>Promise<T>):Promise<T> {
+    const cycle=this.inputCycle,mode=this.getMode();
+    if(!this.fast || signal.aborted)throw new ComputerRequestError("Quick commands unavailable.");
+    // Do not resolve a machine name from a shortcut, even during setup.
+    const s=this.local=await this.getSession(cwd);
+    const free=()=>s===this.local && s.guardsDesktop && !signal.aborted && cycle===this.inputCycle && mode===this.getMode() &&
+      !this.routes.size && !this.drafts.size && !this.flows.pending().length && !this.outputs.pending().length && !this.recognizing;
+    if(!s.guardsDesktop)throw new ComputerRequestError("No local takeover guard.");
+    if(s.desktopActivity?.active)throw new ComputerRequestError("Activity in progress.");
+    if(!free())throw new ComputerRequestError("Desktop busy or unguarded.");
+    const activity=await s.beginDesktopActivity("One local desktop shortcut",signal);
+    try {
+      if(activity==="active" || !free())throw new ComputerRequestError("Desktop changed.");
+      const job=new AbortController(),cancel=AbortSignal.any([signal,job.signal]);
+      const key="*quick*";this.routes.set(key,job);
+      try {
+        const result=await this.routeOwner.run(job,()=>work(s,cancel));
+        if(cancel.aborted || s!==this.local || cycle!==this.inputCycle || mode!==this.getMode())throw Error("Interrupted");
+        return result;
+      }finally{this.routes.delete(key);}
+    }finally{
+      if(activity==="begun")await s.desktopActivity?.end("completed");
+      if(activity!=="active" && s===this.local && cycle===this.inputCycle)await this.finishTurn(false);
+    }
+  }
+
+  private async quickWindow(s:ComputerSession,ref:string,point:QuickPoint|undefined,cwd:string,signal:AbortSignal) {
+    const address=this.address(computerSource("window",ref));
+    const view=await this.read(address,cwd,["image",'capture:{"maxLongEdge":1280,"scale":1}'],signal);
+    const frame=s.windowFrame(ref),state=view?.details.state,target=s.windowTarget(ref);
+    if(!frame || !state || !target || view?.details.status!=="observed" || view.details.popup_hint ||
+       view.details.observation_id!==frame.observation_id || !state.capture_id || !await s.quickNativeReady(ref,signal))throw Error("No current window");
+    const layout=captureLayout(state,target,frame.size);
+    if(point && (point.x<0||point.y<0||point.x>=layout.width||point.y>=layout.height))throw Error("Point outside image");
+    // Changes to the title, window geometry or virtual desktop retire the target.
+    // Keep only an in-memory digest, never the title or pixels in the binding.
+    return {address,proof:createHash("sha256").update(JSON.stringify(layout)).digest("hex")};
+  }
+
+  private async quickBrowser(s:ComputerSession,ref:string,request:QuickPageRequest,signal:AbortSignal):Promise<QuickPageResult> {
+    const address=this.address(computerSource("window",ref));
+    this.retireWindow(ref);this.needsRead.add(ref);
+    let receipt:QuickPageResult={status:"refused"};
+    await this.activity(address,this.place(address),request.action==="bind"?"read":"browser",signal,async()=>{
+      receipt=await s.quickPage(ref,request,signal);
+      const status=receipt.status==="verified"?request.action==="bind"?"observed":"delivered":receipt.status;
+      return {content:[],details:{window_ref:ref,status,mode:this.getMode()}} as ComputerResult;
+    },"page",request.action==="bind");
+    return receipt;
+  }
+
+  bindQuick(cwd:string,source:string|undefined,point:QuickPoint|undefined,signal:AbortSignal):Promise<QuickBinding> {
+    return this.quickScope(cwd,signal,async(s,stop)=>{
+      const address=source?this.address(source):undefined;
+      if(address && address.kind!=="window")throw Error("Use a window, not an observation or viewport");
+      const targets=s.quickTargets().filter(t=>!address || address.ref===t.ref);
+      if(!source && !point && !targets.length)return {kind:"launcher",ref:"",proof:""};
+      if(targets.length!==1)throw Error("No unique owned window");
+      const {ref,kind}=targets[0];
+      const proof=kind==="window" ? (await this.quickWindow(s,ref,point,cwd,stop)).proof :
+        (await this.quickBrowser(s,ref,{action:"bind",point},stop)).proof;
+      if(!proof)throw Error("No bound view");
+      return {ref,kind,proof,point};
+    });
+  }
+
+  runQuick(cwd:string,target:QuickBinding,action:QuickAction,short:boolean,signal:AbortSignal):Promise<QuickResult> {
+    return this.quickScope(cwd,signal,async(s,stop)=>{
+      const {ref,kind,point}=target;
+      if(action==="calculator") {
+        const address=this.address("computer:machine/local");
+        const r=await this.activity(address,this.place(address),"open",stop,()=>s.quickCalculator(stop),"native");
+        return {status:r.details.status==="observed"?"verified":r.details.status==="refused"?"refused":"unknown"};
+      }
+      if(!s.quickTargets().some(t=>t.ref===ref && t.kind===kind))return {status:"refused"};
+      if(kind==="page") {
+        const r=await this.quickBrowser(s,ref,{action,point,proof:target.proof,short},stop);
+        if(r.status!=="verified" || !r.proof)return {status:r.status==="refused"?"refused":"unknown"};
+        return {status:"verified",amount:r.amount,unit:r.unit,next:{...target,proof:r.proof}};
+      }
+      if(kind!=="window" || (action!=="up" && action!=="down"))return {status:"refused"};
+      const live=await this.quickWindow(s,ref,point,cwd,stop);
+      if(live.proof!==target.proof || stop.aborted)return {status:"refused"};
+      const delta_y=(short?1:2)*(action==="down"?1:-1);
+      const r=await this.input(live.address,cwd,{label:"scroll",motionOnly:true,point,
+        native:{action:"scroll",delta_y,unit:"wheel_detents"},web:"Native wheel only"},stop);
+      const m=r.details.scroll_motion;
+      if(r.details.status==="delivered" && m?.verdict==="matched" && m.direction===action && m.displacement_px &&
+         r.details.action_attempts?.length===1 && r.details.action_attempts[0].outcome==="delivered")
+        return {status:"verified",amount:m.displacement_px,unit:"px",next:target};
+      return {status:r.details.status==="refused"?"refused":"unknown"};
+    });
   }
 
   /** Reserve a local window from initial discovery through verification. Nested calls use the

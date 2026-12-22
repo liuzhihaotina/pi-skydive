@@ -11,6 +11,13 @@ public static class PiWindowIdentity {
     [DllImport("user32.dll", CharSet=CharSet.Unicode, SetLastError=true)] public static extern bool SetProp(IntPtr hwnd, string name, IntPtr value);
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr RemoveProp(IntPtr hwnd, string name);
 
+    [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern int GetWindowText(IntPtr h,System.Text.StringBuilder b,int n);
+    public static bool Caption(IntPtr h,string title) {
+        var b=new System.Text.StringBuilder(512);
+        if(String.IsNullOrWhiteSpace(title)||GetWindowText(h,b,512)==0)return false;
+        return b.ToString().StartsWith(title+" - ",StringComparison.Ordinal);
+    }
+
     // An optional foreground hint on the post-capture identity check. Never input authority.
     [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] private static extern int GetClassName(IntPtr h, System.Text.StringBuilder name, int size);
@@ -147,6 +154,9 @@ try {
             if ($request.flow -eq $true) {
                 $reply.flow_ready = $null -ne $identity -and [PiWindowIdentity]::FlowReady($hwnd, $owner) -and ([PiWindowIdentity]::GetProp($hwnd, $key).ToInt64() -eq $value)
                 if ($request.leaf -eq $true) { $reply.flow_ready = $reply.flow_ready -and [PiWindowIdentity]::Leaf($hwnd) }
+                if ($reply.flow_ready -and $request.caption) {
+                    $reply.caption = [PiWindowIdentity]::Caption($hwnd,[string]$request.caption) -and ([PiWindowIdentity]::GetProp($hwnd,$key).ToInt64() -eq $value)
+                }
                 if ($reply.flow_ready -and $request.active -eq $true -and !$request.create) {
                     $reply.active = [PiWindowIdentity]::ActiveProof($hwnd, $owner)
                     $reply.flow_ready = [PiWindowIdentity]::GetProp($hwnd, $key).ToInt64() -eq $value

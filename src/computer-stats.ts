@@ -9,6 +9,10 @@ export class ComputerStats {
     requestAt?:number; outputs:number; outputWait:number; longestWait:number; textStarts:number;
   };
   private last?: string;
+  quick(sample:import("./quick-commands.ts").QuickTiming) {
+    this.last=`Local quick command ${sample.action}: ${sample.status} in ${sample.ms} ms; provider request events: ${sample.requests}. `+
+      "Timed from the input hook through local verification and cleanup. No model turn requested by the shortcut.";
+  }
   constructor(private readonly clock = () => performance.now()) {}
   start() {
     // Automatic continuations and retries can start another low-level run before agent_settled.
@@ -82,4 +86,5 @@ export function registerComputerStats(pi:ExtensionAPI) {
   pi.on("agent_settled",e=>{stats.settle(e.aborted);});
   pi.registerCommand("computer-stats",{description:"Show aggregate in-memory timings for this session's latest settled computer task.",
     handler:async(_args,ctx)=>{ctx.ui.notify(stats.report(),"info");}});
+  return stats;
 }

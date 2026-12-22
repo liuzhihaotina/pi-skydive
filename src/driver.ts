@@ -279,6 +279,21 @@ export class McpDriver implements Driver {
     return current === identity && !this.inputStopped ? proof : undefined;
   }
 
+  /** A tab change can succeed in Playwright while the user still sees another
+   * page. Also check the active native caption without exposing it in results. */
+  async browserCaption(target:WindowTarget,identity:string,title:string,tabs:number):Promise<boolean> {
+    if(!title || title.length>200 || !Number.isInteger(tabs) || tabs<1 || tabs>12 || !this.takeover || !this.windowIdentity || this.inputStopped || this.sourceDomain)return false;
+    // Chromium can append a localized count to the current title. Never use a
+    // substring or an arbitrary suffix to guess which tab we brought forward.
+    const names=[title];
+    if(tabs>1)names.push(`${title} 和另外 ${tabs-1} 个页面`,`${title} and ${tabs-1} more page${tabs===2?"":"s"}`);
+    for(const name of names) {
+      if(this.inputStopped)return false;
+      if(await this.windowIdentity.identify(target,false,undefined,true,undefined,undefined,false,undefined,name)===identity)return !this.inputStopped;
+    }
+    return false;
+  }
+
   /** A guarded identity check never creates a marker or falls back to a PID-only test. */
   async flowWindowReady(target: WindowTarget, identity: string): Promise<boolean> {
     return !this.sourceDomain && !this.inputStopped && !!this.windowIdentity &&

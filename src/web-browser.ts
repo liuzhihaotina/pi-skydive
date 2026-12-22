@@ -513,7 +513,7 @@ export class WebBrowser {
     return new Promise<T>((resolve, reject) => {
       const lost = (message: string) => {
         this.pending.delete(id); settle();
-        if ((op === "flow" || op === "visualFrame" || op === "draft") && this.child.stdin.writable) this.child.stdin.write(JSON.stringify({ cancelFlow: id }) + "\n");
+        if ((op === "flow" || op === "visualFrame" || op === "draft" || op === "quick") && this.child.stdin.writable) this.child.stdin.write(JSON.stringify({ cancelFlow: id }) + "\n");
         reject(new WebError(message, false, true));
       };
       const abort = () => lost("Cancelled after the browser received the request; it may still complete.");

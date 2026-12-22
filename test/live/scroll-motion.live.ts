@@ -14,7 +14,8 @@ import { HumanStop } from "../../src/human-stop.ts";
 import { computerAction } from "../../src/provider.ts";
 import { scrollPlan } from "../../src/computer-tools.ts";
 
-const enabled=process.platform==="win32" && process.env.LIVE_MACHINE==="local" && process.env.LIVE_SCROLL_MOTION==="1";
+const shortcuts=process.env.LIVE_QUICK_NATIVE==="1";
+const enabled=process.platform==="win32" && process.env.LIVE_MACHINE==="local" && (process.env.LIVE_SCROLL_MOTION==="1" || shortcuts);
 const quick=process.env.LIVE_MOTION_QUICK==="1";
 // The native wheel and its capture id must target only the test form. The
 // application writes its own signed displacement after painting the new list.
@@ -28,6 +29,7 @@ test.skipIf(!enabled)("SAFE: real posted wheel, cropped and full evidence, one d
   const off=human.onStop(()=>{void r.revokeInput();});const raw=driver.call.bind(driver);
   let child:ChildProcess|undefined,hwnd=0,claimed=false,tracking=false,shots=0,walks=0,sends=0,latest:unknown,blocked=false;
   const events:string[]=[];
+  let detents=1,centreX=380,centreY=240;
   driver.call=async(name,args,signal)=>{
     if(name==="list_apps")return {content:[],structuredContent:{apps:[{name:title,launch_path:"fixture:motion"}]}};
     if(name==="launch_app"){
@@ -46,17 +48,26 @@ test.skipIf(!enabled)("SAFE: real posted wheel, cropped and full evidence, one d
     const target=(args.target??args) as Record<string,unknown>;
     if(target.window_id!==hwnd || (name!=="release_window" && target.pid!==child?.pid) ||
        !["claim_window","release_window","get_window_state","get_window_control_state","scroll_at"].includes(name)){
-      blocked=true;throw Error("Unexpected target or operation");
+      console.log('Motion fixture: unexpected operation or target',name);blocked=true;throw Error("Unexpected target or operation");
     }
     if(name==="scroll_at"){
       if(!claimed || !tracking || sends || human.stopped || !args.capture_id || args.capture_id!==latest ||
-        args.delivery_mode!=="background" || args.unit!=="wheel_detents" || args.delta_x!==0 || Math.abs(Number(args.delta_y))!==1 ||
-        args.x!==380 || args.y!==240){blocked=true;throw Error("Unexpected or repeated wheel");}
+        args.delivery_mode!=="background" || args.unit!=="wheel_detents" || args.delta_x!==0 || Math.abs(Number(args.delta_y))!==detents ||
+        args.x!==centreX || args.y!==centreY){
+          console.log('Motion fixture: wheel rejected',{claimed,tracking,sends,stopped:human.stopped,fresh:latest===args.capture_id,
+            mode:args.delivery_mode,dx:args.delta_x,dy:args.delta_y,detents,x:args.x,y:args.y});
+          blocked=true;throw Error("Unexpected or repeated wheel");
+        }
       sends++;
     }
     const res=await raw(name,args,signal);
     if(name==="get_window_state"){
       latest=res.structuredContent?.capture_id;
+      if(shortcuts && tracking){
+        const width=Number(res.structuredContent?.screenshot_width),height=Number(res.structuredContent?.screenshot_height);
+        if(Math.abs(width-760)>2 || Math.abs(height-480)>2)throw Error("Unexpected test window geometry");
+        centreX=Math.floor(width/2);centreY=Math.floor(height/2);
+      }
       if(tracking){shots++;if(args.include_accessibility_tree!==false)walks++;}
     }
     if(name==="claim_window")claimed=res.structuredContent?.status==="claimed";
@@ -69,6 +80,26 @@ test.skipIf(!enabled)("SAFE: real posted wheel, cropped and full evidence, one d
     const opened=await r.perform(at("computer:machine/local"),cwd,JSON.stringify({action:"open",app:title}));
     expect(opened.details).toMatchObject({mode:"safe",status:"observed",target:{pid:child!.pid,window_id:hwnd}});expect(claimed).toBe(true);
     const win=at("computer:window/"+opened.details.window_ref),viewport=at(win.source+"/centre");
+    if(shortcuts){
+      await r.endDesktopActivity("local");await r.finishTurn(false);
+      const start=performance.now();const bound=await r.bindQuick(cwd,undefined,undefined,AbortSignal.timeout(5000));
+      expect(bound.kind).toBe("window");console.log('QUICK-BIND',Math.round(performance.now()-start));
+      for(let i=0;i<(quick?3:13);i++){
+        events.length=shots=walks=sends=0;
+        const scene=i===0?"warmup":"normal",dir=i%2?"up":"down",short=i%4<2;
+        child!.stdin!.write(scene+"\n");for(let j=0;j<90&&!events.length;j++)await sleep(10);
+        expect(events).toEqual(["armed "+scene]);await sleep(70);tracking=true;detents=short?1:2;
+        const t=performance.now();const result=await r.runQuick(cwd,bound,dir,short,AbortSignal.timeout(5000));
+        const ms=+(performance.now()-t).toFixed(1);tracking=false;await sleep(65);
+        console.log('QUICK-WIN',JSON.stringify({i,dir,short,ms,detents,shots,walks,sends,events,status:result.status,px:result.amount}));
+        expect(result.status).toBe("verified");expect(result.amount).toBe(66*detents);expect(result.unit).toBe('px');
+        expect(blocked).toBe(false);expect(human.stopped).toBe(false);expect(walks).toBe(0);expect(sends).toBe(1);
+        // One driver request posts one wheel message per detent.
+        const sign=dir==="down"?1:-1;
+        expect(events).toEqual(["armed "+scene,...Array.from({length:detents},(_,n)=>`wheel ${n+1} ${sign*66*(n+1)} ${-120*sign}`)]);
+      }
+      return;
+    }
     const n=quick?2:7;
     const trials=Array.from({length:n},(_,i)=>(i%2?[false,true]:[true,false]).map(compact=>({scene:"normal",compact,i,dy:i%2?-1:1,scoped:i%3===2}))).flat();
     for(const scene of ["reverse","ignored","repeat","flash"])trials.push({scene,compact:true,i:n,dy:1,scoped:false});

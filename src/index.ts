@@ -7,6 +7,7 @@ import { loadComputerConfig } from "./config.ts";
 import { McpDriver } from "./driver.ts";
 import { registerComputerMode } from "./mode.ts";
 import { registerComputerStats } from "./computer-stats.ts";
+import { registerQuickCommands } from "./quick-commands.ts";
 import { registerSetupCommand } from "./setup-command.ts";
 import { ComputerSession, type ComputerResult } from "./session.ts";
 import { registerComputerProvider } from "./provider.ts";
@@ -82,8 +83,12 @@ export default async function computerUse(pi: ExtensionAPI): Promise<void> {
     session = undefined;
     return result;
   }, openSandbox, connectMachine, getMode);
-  if (provider.resources.fast) registerComputerStats(pi);
-  cancelWork = () => provider.resources.revokeInput();
+  let clearQuick:(()=>void)|undefined;
+  if (provider.resources.fast) {
+    const stats=registerComputerStats(pi);
+    clearQuick=registerQuickCommands(pi,provider.resources,getMode,humanStop,sample=>stats.quick(sample));
+  }
+  cancelWork = () => {clearQuick?.();return provider.resources.revokeInput();};
   canEnterSafe = () => !provider.resources.hasUnapprovedAgentBrowser();
   // Every extension has loaded by session_start, so an IDE that accepts the provider has done so by now.
   let registered = false;

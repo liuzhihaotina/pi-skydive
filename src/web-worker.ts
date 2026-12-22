@@ -17,6 +17,7 @@ import type { ConditionResult, UiCondition } from "./ui-conditions.ts";
 import type { FlowReply, FlowTick } from "./window-flow.ts";
 import type { PageOfferRequest, Offer } from "./window-route.ts";
 import { pageDraft, type PageDraft, type PageDraftResult } from "./web-draft.ts";
+import { QuickPages } from "./web-quick.ts";
 import { ariaTreeFromYaml, matchesAriaTemplate } from "./aria-match.ts";
 import { elementRect, framePoint, matchesViewport, pageImageSize, type CssBox, type Derive, type PageFrame, type PageGeometry } from "./web-geometry.ts";
 
@@ -1138,6 +1139,8 @@ if ($p.ExitCode -ne 0) { throw 'The owned browser exited abnormally' }`;
   return {};
 }
 
+const quickPages=new QuickPages({active:()=>active,tabs:()=>tabs,revision:flowRevision,blocked:pageBlocked,
+  geometry:readFrameGeometry,select:tab=>{active=byId(tab.id);}});
 const operations: Record<string, (args: never) => Promise<unknown>> = { open, approve, snapshot, act, check, screenshot, capturePageFrame, routeProbe, close };
 const input = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
 // A cancelled request may still be running. Never let close overtake an unfinished open or approval.
@@ -1148,13 +1151,14 @@ input.on("line", line => {
   let request: { id: number; op: string; args: never; cancelFlow?: number };
   try { request = JSON.parse(line); } catch { process.stdout.write(JSON.stringify({ error: { message: "Invalid worker request." } }) + "\n"); return; }
   if (request?.cancelFlow !== undefined) { flowStops.get(request.cancelFlow)?.abort(); return; }
-  const controller = request?.op === "flow" || request?.op === "visualFrame" || request?.op === "draft" ? new AbortController() : undefined;
+  const controller = request?.op === "flow" || request?.op === "visualFrame" || request?.op === "draft" || request?.op === "quick" ? new AbortController() : undefined;
   if (controller) flowStops.set(request.id, controller);
   operationsTail = operationsTail.then(async () => {
     let id: number | undefined;
     try {
       id = request.id;
-      const operation = controller ? (args: never) => request.op === "draft" ? verifiedPageDraft(args, controller.signal)
+      const operation = controller ? (args: never) => request.op === "quick" ? (pageFrame=undefined,quickPages.run(args,controller.signal))
+        : request.op === "draft" ? verifiedPageDraft(args, controller.signal)
         : request.op === "visualFrame" ? visualFrame(args, controller.signal) : flow(args, controller.signal)
         : Object.hasOwn(operations, request.op) ? operations[request.op] : undefined;
       if (!operation) throw new Error(`Unknown browser operation: ${request.op}`);

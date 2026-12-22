@@ -34,6 +34,10 @@ For a series of actions, use `computer_session` to begin on the host machine bef
 - Put several known steps into one Codemode script that checks each receipt and stops at a refusal or an unknown outcome.
 - Each input call returns after its change list: about 0.2 s on a light page, up to 2 s on a heavy animated one. Against a moving target, send the whole manoeuvre as one `computer_timeline` planned from a measured motion model, not as a loop of short calls.
 
+### Direct user commands (fast trial)
+
+`/computer-quick on` is an optional **user-only** input mode for exact navigation phrases on a single session-opened local target. Only describe it to the user; do not invoke it from tools, scripts or generated messages. `/computer-quick off` disables it. Never hand an uncertain operation off to another executor. Normal prompts still require the usual permissions and checks. See `docs:computer` for target restrictions and examples.
+
 ### Single-action routing (fast trial)
 
 - `computer_route` chooses a route before a single operation. Use `inspect` on a local, claimed Windows window for aggregate UIA counts only. Never treat this as a successful click, a list of writable fields or permission to act. Zero or timed-out counts do not establish a painted surface.
