@@ -5,6 +5,9 @@
  */
 export class HumanStop {
   private reason?: string;
+  private revision = 0;
+  get generation() { return this.revision; }
+  get takeover() { return this.reason === "desktop-activity"; }
   private readonly stopListeners = new Set<(reason: string) => void>();
   private readonly resumeListeners = new Set<() => void>();
 
@@ -12,13 +15,15 @@ export class HumanStop {
 
   /** The refusal every call gets while stopped. */
   message(): string {
-    return "human_stop: the human pressed Escape three times and stopped computer use on their desktop. Nothing was sent. " +
+    return (this.takeover ? "human_stop: desktop input changed while an action was pending. Input paused. " :
+      "human_stop: the human pressed Escape three times and stopped computer use on their desktop. Nothing was sent. ") +
       "Do not retry or work around it; tell the human and wait until they turn it on again with /computer-mode.";
   }
 
   /** The first report wins; later ones while stopped change nothing. */
   stop(reason = "Escape pressed three times"): void {
     if (this.reason !== undefined) return;
+    this.revision++;
     this.reason = reason;
     for (const listener of this.stopListeners) listener(reason);
   }

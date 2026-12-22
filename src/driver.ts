@@ -16,6 +16,7 @@ import { sha256Files, verifyBundledRuntime } from "./native-runtime.ts";
 import type { NativePlatform } from "./observation-source.ts";
 import { NativeVisuals, VisualSettings, nativeVisualOptions, type WindowObserver } from "./native-visuals.ts";
 import { reportsHumanStop, type HumanStop } from "./human-stop.ts";
+import { DesktopTakeover } from "./desktop-takeover.ts";
 import { DesktopActivity, type ActivityConnection, type DesktopActivityStatus } from "./desktop-activity.ts";
 
 /**
@@ -237,10 +238,26 @@ export class McpDriver implements Driver {
       : hostIdentityPeer(config.ssh ? config.sshWindows ? windowsSshRunner(config.ssh) : sshRunner(config.ssh, config.interop) : localRunner(config.interop ?? process.env.WSL_INTEROP)));
   }
 
+  takeover?: DesktopTakeover;
+  /** Explicitly enabled by the local fast trial only. No global hooks or desktop
+   * recording. A companion, remote machine or isolated session never arms this. */
+  enableTakeover() {
+    const peer=this.windowIdentity, stop=this.humanStop;
+    if (this.takeover || !peer || !stop || !this.desktopActivity || this.sourceDomain || this.platform!=="windows" || process.platform!=="win32") return;
+    const fence=this.takeover=new DesktopTakeover(stop, async (target,identity)=>{
+      let tick:number|undefined;
+      const current=await peer.identify(target,false,undefined,false,undefined,undefined,false,value=>{tick=value;});
+      return current===identity?tick:undefined;
+    });
+    this.stopSubscriptions.push(stop.onStop(()=>fence.reset()),stop.onResume(()=>fence.reset()));
+  }
+
   /** Bind a native lifetime only where supported. Unsupported platforms never start a Windows peer. */
   identity(target: WindowTarget, create: boolean, signal?: AbortSignal, report?: (hint: PopupHint) => void): Promise<string | undefined> {
     signal?.throwIfAborted();
-    return this.windowIdentity?.identify(target, create, signal, false, this.sourceDomain || create ? undefined : report) ?? Promise.resolve(undefined);
+    const fence=this.takeover;
+    return this.windowIdentity?.identify(target, create, signal, false, this.sourceDomain || create ? undefined : report,
+      undefined,false,!create && fence ? tick=>fence.arm(tick) : undefined) ?? Promise.resolve(undefined);
   }
 
   /** Read-only comparison inside the existing local lifetime peer. No text is returned. */
@@ -525,7 +542,9 @@ export class McpDriver implements Driver {
       return { content: [], structuredContent: { effect: "refused", code: "key_hold_unavailable" }, isError: true };
     if (this.humanStop?.stopped)
       return { content: [{ type: "text", text: this.humanStop.message() }], structuredContent: { status: "refused", effect: "refused", code: "human_stop", attempted: false }, isError: true };
+    const generation=this.humanStop?.generation;
     const client = await this.connect(signal);
+    if (generation!==this.humanStop?.generation) return { content:[], structuredContent:{status:"refused",effect:"refused",code:"input_generation_expired",attempted:false},isError:true };
     if (this.humanStop?.stopped)
       return { content: [{ type: "text", text: this.humanStop.message() }], structuredContent: { status: "refused", effect: "refused", code: "human_stop", attempted: false }, isError: true };
     if (this.nativeTools && !this.nativeTools.has(name))

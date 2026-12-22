@@ -423,14 +423,15 @@ const scrollParameters = Type.Object({
 }, { additionalProperties: false });
 
 /** What computer_scroll sends: wheel notches at a point, or an accessibility scroll of a native element target. */
-export function scrollPlan(params: Static<typeof scrollParameters>): InputPlan {
+export function scrollPlan(params: Static<typeof scrollParameters> & {motion_only?:boolean}): InputPlan {
   const dx = params.delta_x ?? 0, dy = params.delta_y ?? 0;
   if (!dx && !dy) throw new ComputerRequestError("scroll needs delta_x or delta_y.");
   const aimed = aim(params, "scroll", false);
   const native = aimed.target === undefined ? { action: "scroll", ...(dx ? { delta_x: dx } : {}), ...(dy ? { delta_y: dy } : {}), unit: "wheel_detents" }
     : dx && dy ? "Scroll a native element along one axis at a time, or give a point."
     : { action: "scroll", direction: dy > 0 ? "down" : dy < 0 ? "up" : dx > 0 ? "right" : "left", amount: Math.abs(dx || dy), ...timeout(params) };
-  return { label: "scroll", ...aimed, ...shared(params), native,
+  if(params.motion_only && (aimed.target!==undefined || (dx && dy))) throw new ComputerRequestError("motion_only requires a single wheel axis without an element target.");
+  return { label: "scroll", ...aimed, ...shared(params), native, ...(params.motion_only?{motionOnly:true}:{}),
     web: aimed.point ? { action: "timeline", events: [pageMove(0, aimed), { at_ms: 0, type: "wheel", ...(dx ? { dx: dx * 100 } : {}), ...(dy ? { dy: dy * 100 } : {}) }] }
       : { action: "scroll", ...(dx ? { delta_x: dx * 100 } : {}), ...(dy ? { delta_y: dy * 100 } : {}), ...timeout(params) } };
 }
@@ -876,7 +877,9 @@ export function registerComputerTools(pi: ExtensionAPI, resources: ComputerResou
   pi.registerTool({
     ...common, name: "computer_scroll", label: "Computer scroll",
     description: "Use computer_scroll to scroll an element or send wheel input at a point or the middle of a window or page.",
-    parameters: fillToolNames(scrollParameters, names), annotations: inputAnnotations,
+    parameters: fillToolNames(resources.fast ? Type.Object({ ...scrollParameters.properties,
+      motion_only: Type.Optional(Type.Boolean({ description:"Local native Windows wheel, or an explicit CSS point on a disposable page after a DOM read. Omit images on confirmed movement; read again before input. No fallback or replay." })),
+    }, {additionalProperties:false}) : scrollParameters, names), annotations: inputAnnotations,
     ...rendered("computer_scroll"),
     async execute(_id, params, signal, _update, ctx) { return input(params.window, "scroll", () => scrollPlan(params), ctx.cwd, signal); },
   });

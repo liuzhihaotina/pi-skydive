@@ -92,6 +92,12 @@ export function presentComputerResult(result: ComputerResult, full = false, comp
   if (d.window_ref) lines.push(`Window: ${computerSource("window", d.window_ref)}`);
   if (d.mode === "yolo" && d.popup_hint) lines.push(`At capture: a separate ${d.popup_hint === "open_with" ? "Windows Open With picker" : "dialog"} may be in front, outside this window image. Stop app input; use computer_popup inspect. Not proof of ownership.`);
   if (d.action_attempts?.length) lines.push(`action_attempts: ${JSON.stringify(d.action_attempts)}`);
+  if (d.scroll_motion) {
+    const m=d.scroll_motion;
+    lines.push(`Scroll motion: ${m.verdict}; requested ${m.direction}, ${m.space} image`+
+      (m.displacement_px!==undefined?`, estimated ${m.displacement_px} px`:` (${m.reason})`)+
+      (m.verdict==="matched"?". Pixel evidence only, not proof of the destination.":". Stop; inspect the pane or its boundary. Do not replay."));
+  }
   if (d.viewport) lines.push(`Viewport: ${d.viewport.source}; points on it are pixels of its ${d.viewport.image.width}x${d.viewport.image.height} image`);
   if (d.window_state_id && d.status === "observed") {
     const sample = d.window_state_kind === "management" ? record(state.state) : state;
@@ -327,6 +333,7 @@ function fittingLines(lines: readonly string[], budget: number): string[] {
 
 /** Preserve uncertainty when a later refusal follows an already-delivered action prefix. */
 export function computerEffect(result: ComputerResult): "applied" | "not-applied" | "unknown" {
+  if (result.details.scroll_motion && result.details.scroll_motion.verdict !== "matched") return "unknown";
   if (!result.isError && ["delivered", "observed", "closed"].includes(result.details.status)) return "applied";
   const sequence = record(result.details.state?.sequence);
   const mayHaveDispatched = result.details.action_attempts?.some(row => row.outcome !== "refused") ||
@@ -361,6 +368,7 @@ export interface ComputerReceipt {
   /** Whether the addressed observation can no longer be used for input. */
   input_consumed: boolean;
   application_effect: "unverified";
+  scroll_motion?: ComputerResult["details"]["scroll_motion"];
   reason: string | null;
   code: string | null;
   /** Page state after a browser action. */
@@ -411,6 +419,7 @@ export function computerReceipt(source: string, action: string | null, outcome: 
     ...(d.verification ? { verification: { verdict: d.verification.verdict, timed_out: d.verification.timed_out, samples: d.verification.samples,
       elapsed_ms: d.verification.elapsed_ms, ...(d.verification.reason ? { reason: d.verification.reason } : {}), conditions: d.verification.conditions } } : {}),
     ...(d.action_attempts?.length ? { action_attempts: d.action_attempts } : {}),
+    ...(d.scroll_motion ? { scroll_motion:d.scroll_motion } : {}),
     ...(Array.isArray(sequence.steps) ? { steps: (sequence.steps as Record<string, unknown>[]).map(step => ({ index: step.index as number, action: step.action, status: step.status })) } : {}),
     ...(d.successor?.diff ? { changes: d.successor.diff } : {}),
     text: outcome.text,

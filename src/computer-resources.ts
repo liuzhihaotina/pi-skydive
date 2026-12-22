@@ -5,7 +5,10 @@ import { parseComputerAddress, computerSource, displaySource, viewportSource, AD
 import { clipViewport, pngSize, viewportImage, viewportImageSize, viewportPoint, viewportRect, windowPoint, VIEWPORT_CAP, type Viewport } from "./viewport.ts";
 import { FULL_RESOLUTION } from "./cua-image-settings.ts";
 import { WATCH_DEFAULTS } from "./watch.ts";
-import type { PixelBox } from "./pixel-diff.ts";
+import type { PixelBox, PixelFrame } from "./pixel-diff.ts";
+import { scrollMotion, type ScrollMotion, type WheelIntent } from "./scroll-motion.ts";
+import { isDeepStrictEqual } from "node:util";
+import { shellDesktop } from "./shell-desktop.ts";
 import { ShortAddresses, SHORT_REFERENCE } from "./short-addresses.ts";
 import { parseComputerViews } from "./computer-views.ts";
 import { WindowFlows, flowRequest, type FlowReceipt } from "./window-flow.ts";
@@ -142,6 +145,8 @@ export interface InputPlan {
   real?: boolean;
   /** Native windows: take the focus for this action and hand it back afterwards; without it input goes to the window in the background. */
   foreground?: boolean;
+  /** Suppress image attachments only for positively matched native wheel movement. */
+  motionOnly?: boolean;
   /** Runs after this one is delivered, such as Enter after typing. */
   then?: InputPlan;
 }
@@ -161,6 +166,7 @@ const LOCATOR_VERBS: Record<string, string> = { fill: "set_value", dblclick: "do
  * `frame` holds the window's pixels before the action, when the input observation had them.
  */
 interface FollowUp { successor: boolean; explicit: boolean; frame?: WindowFrame;
+  wheel?: WheelIntent; motionOnly?: boolean; wheelRevision?:string;
   /** Where the input landed, in the input observation's pixels; the pixel change list puts areas near it first. */
   focus?: InputPoint;
   /** A Playwright screenshot of the page before a page action, in CSS pixels, for its pixel change list. */
@@ -408,6 +414,24 @@ export class ComputerResources {
   /** A displayed page image is a frame, not a DOM observation. At most one per browser, three overall. */
   private readonly visualFrames = new Map<string, { window: string; frame: PageFrame; png: Buffer }>();
   private flowEpoch = 0;
+  private inputCycle = 0;
+  /** Stop, mode changes and aborts spend old input authority. A guarded desktop
+   * also retires observations when the agent settles, before resetting its pulse. */
+  revokeInput() {
+    this.inputCycle++;
+    for (const ref of this.local?.revokeInput() ?? []) {
+      this.retireWindow(ref);
+      this.needsRead.add(ref);
+      this.lastUi.delete(ref);
+    }
+    return this.cancelFlows();
+  }
+  finishTurn(aborted:boolean) {
+    return aborted || this.local?.guardsDesktop ? this.revokeInput() : this.cancelFlows();
+  }
+  private checkCycle(cycle:number) {
+    if(cycle!==this.inputCycle)throw new ComputerRequestError("Input was interrupted. Stop; obtain a fresh observation after the human resumes.");
+  }
   cancelFlows(clear = false) {
     this.flowEpoch++; // Invalidate a start still resolving the observation's owner.
     this.local?.cancelPopups();
@@ -850,6 +874,7 @@ export class ComputerResources {
 
   /** Acquire a requested native projection, or inspect one explicitly issued observation; the receipt names its machine. */
   async read(address: ComputerAddress, cwd: string, views?: readonly string[], signal?: AbortSignal): Promise<ComputerResult | undefined> {
+    const cycle=this.inputCycle;
     // On controlled browsers the default input addresses the page. In the trial, default Read matches it.
     // An explicit full/image/ui still means the native window, including the browser's own controls.
     if (this.fast && address.kind === "window" && !views?.length && (await this.routeAddress(cwd, address, signal)).session.isBrowserWindow(address.ref))
@@ -866,7 +891,15 @@ export class ComputerResources {
         address.kind === "machine" && address.part === "displays" && !views?.length);
     if (displayRead && (address.kind === "display" || address.kind === "machine"))
       await this.machineSession(cwd, address.kind === "display" ? address.machine : address.ref, signal);
-    return this.activity(address, this.place(address), "read", signal, () => this.look(address, cwd, views, view, signal), route, true,
+    return this.activity(address, this.place(address), "read", signal, async () => {
+      this.checkCycle(cycle);
+      const result=await this.look(address, cwd, views, view, signal);
+      if(cycle!==this.inputCycle && (address.kind==="window" || address.kind==="viewport")) {
+        this.retireWindow(address.ref);this.needsRead.add(address.ref);
+        this.checkCycle(cycle);
+      }
+      return result;
+    }, route, true,
       { eligible: windowRead || displayRead, connect: displayRead, anchor: windowRead });
   }
   /** Capture frames of a window or display over time for computer_record; the sequence address then takes frame Reads. */
@@ -1269,14 +1302,21 @@ export class ComputerResources {
       catch (error) { throw new ComputerRequestError(error instanceof Error ? error.message : String(error)); }
     }
     const place = this.place(address);
-    return this.activity(address, place, "manage", signal, () => this.manageAt(address.ref, cwd, management, command.action, place, signal));
+    const cycle=this.inputCycle;
+    return this.activity(address, place, "manage", signal, () => {
+      this.checkCycle(cycle);
+      return this.manageAt(address.ref, cwd, management, command.action, place, signal);
+    });
   }
 
   private async manageAt(window: string, cwd: string,
     management: WindowManagementCommand | undefined, action: unknown, place: Place | undefined, signal?: AbortSignal): Promise<ComputerResult> {
+    const cycle=this.inputCycle;
     const session = await this.sessionFor(cwd, { window_ref: window }, signal);
+    this.checkCycle(cycle);
     this.retireWindow(window);
     const state = await session.observeWindowState(window, signal);
+    this.checkCycle(cycle);
     const id = state.details.window_state_id;
     if (state.details.status !== "observed" || !id) return this.stamp(place, state);
     if (management && state.details.window_state_kind !== "management")
@@ -1602,9 +1642,14 @@ export class ComputerResources {
     try { action = validateWebAction(command); }
     catch (error) { throw new ComputerRequestError(error instanceof Error ? error.message : String(error)); }
     const place = this.place(address);
+    const cycle=this.inputCycle;
     const session = await this.sessionFor(cwd, { window_ref: address.ref }, signal);
+    this.checkCycle(cycle);
     this.retireWindow(address.ref);
-    const result = await this.activity(address, place, "browser", signal, () => session.actPage(address.ref, action, signal), "page");
+    const result = await this.activity(address, place, "browser", signal, () => {
+      this.checkCycle(cycle);return session.actPage(address.ref, action, signal);
+    }, "page");
+    if(cycle!==this.inputCycle)return this.interrupted(address.ref,result);
     return this.stamp(place, result.details.dom ? this.remember({ window_ref: address.ref }, result) : result);
   }
   /**
@@ -1620,15 +1665,32 @@ export class ComputerResources {
     const viewport = address.kind === "viewport" ? this.viewport(address) : undefined;
     if (viewport && plan.space !== undefined) throw new ComputerRequestError("space does not apply in a viewport: its points are pixels of the viewport's image.");
     const place = this.place(address);
+    const cycle=this.inputCycle;
     const session = await this.sessionFor(cwd, { window_ref: address.ref }, signal);
-    return this.inputAt(address, session, plan, cwd, place, signal, viewport);
+    this.checkCycle(cycle);
+    if (plan.motionOnly) {
+      const page=usesPage(plan,session.isBrowserWindow(address.ref),!!viewport);
+      if(!this.fast || plan.label!=="scroll" || plan.target!==undefined || session!==this.local ||
+        (page ? !plan.point || !session.canReadPageFrame(address.ref) : !session.canReadReceipt(address.ref)))
+        throw new ComputerRequestError("Motion-only feedback requires a claimed Windows wheel target or a point on a disposable page.");
+    }
+    const result=await this.inputAt(address, session, plan, cwd, place, signal, viewport);
+    return cycle===this.inputCycle?result:this.interrupted(address.ref,result);
+  }
+
+  private interrupted(ref:string,result:ComputerResult):ComputerResult {
+    this.retireWindow(ref);this.needsRead.add(ref);
+    const attempts=result.details.action_attempts, uncertain=result.details.status!=="refused" || attempts?.some(a=>a.outcome!=="refused");
+    return {content:[{type:"text",text:"Desktop input interrupted. Stop; no replay. Wait for the human and read again."}],isError:true,
+      details:{status:uncertain?"unknown":"refused",mode:this.getMode(),window_ref:ref,action_attempts:attempts,state:{code:"input_generation_expired"}}};
   }
 
   private async inputAt(address: ComputerAddress & { ref: string }, session: ComputerSession,
     plan: InputPlan, cwd: string, place: Place | undefined, signal?: AbortSignal, viewport?: Viewport): Promise<ComputerResult> {
     const window = address.ref;
+    const cycle=this.inputCycle;
     const runStep = (step: InputPlan) => this.activity(address, place, activityKind(step.label), signal,
-      () => this.inputStep(window, session, step, cwd, signal, viewport),
+      () => {this.checkCycle(cycle);return this.inputStep(window, session, step, cwd, signal, viewport);},
       usesPage(step, session.isBrowserWindow(window), !!viewport) ? "page" : "native", false, { eligible: true });
     const started = performance.now();
     // The first step spends native hints. Bind a unique continuation before changing the first target.
@@ -1644,7 +1706,7 @@ export class ComputerResources {
     }
     let result = await runStep(plan);
     // A follow-up such as Enter after typing runs only after the first part was delivered.
-    if (follow && result.details.status === "delivered") {
+    if (follow && cycle===this.inputCycle && !signal?.aborted && result.details.status === "delivered") {
       // Keys that follow input which needed the focus need it too.
       if (result.details.action_capability?.requested_delivery === "foreground") follow = { ...follow, foreground: true };
       const prior = result.details.action_attempts ?? [];
@@ -1713,7 +1775,8 @@ export class ComputerResources {
     try { action = validateWebAction(command); }
     catch (error) { throw new ComputerRequestError(error instanceof Error ? error.message : String(error)); }
     const dom = session.inputView(window).dom;
-    if (plan.frameId === undefined && dom && this.snapshots.has(dom)) return this.performAt({ kind: "observation", ref: dom, source: computerSource("observation", dom) }, cwd, JSON.stringify(command), signal);
+    if (plan.frameId === undefined && dom && this.snapshots.has(dom)) return this.performAt({ kind: "observation", ref: dom, source: computerSource("observation", dom) }, cwd, JSON.stringify(command), signal,undefined,plan.motionOnly);
+    if (plan.motionOnly)throw new ComputerRequestError("Motion-only page input requires a current DOM read.");
     this.retireWindow(window);
     const result = await session.actPage(window, action, signal, plan.frameId);
     return result.details.dom ? this.remember({ window_ref: window }, result) : result;
@@ -1725,6 +1788,7 @@ export class ComputerResources {
    * on a target goes through UI Automation; when no pattern carries it, which sends nothing, it goes again as real input.
    */
   private async nativeStep(window: string, session: ComputerSession, plan: InputPlan, cwd: string, signal?: AbortSignal, viewport?: Viewport): Promise<ComputerResult> {
+    const cycle=this.inputCycle;
     if (typeof plan.native === "string") throw new ComputerRequestError(plan.native);
     const command: Record<string, unknown> = structuredClone(plan.native);
     const action = String(command.action);
@@ -1775,6 +1839,7 @@ export class ComputerResources {
         this.retireWindow(window, "native");
         const captured = this.remember({ window_ref: window }, await (viewport ? session.observeFull(window, signal, inputGranularity(current))
           : session.observeQuiet(window, signal, { granularity: "image", ...(seen && seen <= FULL_RESOLUTION ? { maxLongEdge: seen, scale: 1 } : {}) })));
+        this.checkCycle(cycle);
         if (captured.details.status !== "observed") return captured;
         view = session.inputView(window);
       }
@@ -1811,14 +1876,16 @@ export class ComputerResources {
       if (hint && action !== "drag") retry = () => NATIVE_LOCATOR_ACTIONS.includes(LOCATOR_VERBS[action] ?? action) ? { ...plan, target: suggestLocator(this.hinted(view, hint)) }
         : { ...plan, target: undefined, point: seen(centre(hint)) };
       const observation = { kind: "observation" as const, ref: native.id, source: computerSource("observation", native.id), ...(hint && action !== "drag" ? { hint } : {}) };
-      result = await this.performAt(observation, cwd, JSON.stringify(command), signal, box);
+      result = await this.performAt(observation, cwd, JSON.stringify(command), signal, box, plan.motionOnly);
     }
     if (viewport) result = { ...result, details: { ...result.details, viewport: ComputerResources.viewportDetails(viewport, box ?? viewport.rect) } };
     const capability = result.details.action_capability;
     // The driver refuses, before sending anything, a route it knows the target cannot take. Taking the focus does not pass
     // Windows' integrity barrier, so a refusal for an elevated window stays the answer.
     const background = command.delivery_mode === "background";
-    if (!structural && !background || result.details.status !== "refused" || capability?.background !== "unavailable" || capability.code === "background_uipi_blocked") return result;
+    if (!structural && !background || result.details.status !== "refused" || capability?.background !== "unavailable" ||
+        capability.code === "background_uipi_blocked" || result.details.action_attempts?.some(a => a.outcome !== "refused") ||
+        cycle!==this.inputCycle || signal?.aborted || plan.motionOnly) return result;
     // A ref acted on a capture without the viewport's pixels; its retry point is in the window's latest image.
     // The structural retry goes to the window in the background and can take the foreground from there.
     let again: ComputerResult;
@@ -1846,7 +1913,8 @@ export class ComputerResources {
   /** Dispatch exactly one JSON command of a computer_* tool against its address-bound target; the receipt names its machine. */
   async perform(address: ComputerAddress, cwd: string, value: string, signal?: AbortSignal): Promise<ComputerResult> {
     const place = this.place(address);
-    const run = () => this.performAt(address, cwd, value, signal);
+    const cycle=this.inputCycle;
+    const run = () => {this.checkCycle(cycle);return this.performAt(address, cwd, value, signal);};
     if (!place) return this.stamp(place, await run());
     const command = commandObject(value);
     const action = command.action;
@@ -1869,7 +1937,8 @@ export class ComputerResources {
       { eligible: !["files", "clipboard", "other"].includes(kind) && action !== "webview2_debugging",
         connect: nativeOpen, anchor: nativeOpen }));
   }
-  private async performAt(address: ComputerAddress, cwd: string, value: string, signal?: AbortSignal, viewport?: PixelBox): Promise<ComputerResult> {
+  private async performAt(address: ComputerAddress, cwd: string, value: string, signal?: AbortSignal, viewport?: PixelBox, motionOnly=false): Promise<ComputerResult> {
+    const cycle=this.inputCycle;
     if (address.kind === "sandbox") {
       const sandbox = this.sandbox(address.ref);
       const command = commandObject(value);
@@ -1933,6 +2002,7 @@ export class ComputerResources {
       const command = commandObject(value);
       this.checkFresh(address.ref);
       const session = await this.sessionFor(cwd, { window_ref: address.ref });
+      this.checkCycle(cycle);
       if (command.action === "attach_browser") {
         only(command, ["action"]);
         return session.attachBrowser(address.ref, signal);
@@ -1958,24 +2028,47 @@ export class ComputerResources {
     if (window && command.target !== undefined && !snapshot.result.details.dom) {
       if (address.hint !== undefined) throw new ComputerRequestError("Choose the ref or a locator target, not both.");
       this.retire(address.ref);
-      return this.locatorAction(window, await this.sessionFor(cwd, { window_ref: window }), command, cwd, signal, { successor: true, explicit: false });
+      const session=await this.sessionFor(cwd, {window_ref:window});
+      this.checkCycle(cycle);
+      return this.locatorAction(window, session, command, cwd, signal, { successor: true, explicit: false });
     }
     const focus = inputFocus(command, snapshot.result.details.ui, address.hint);
     let follow = window ? await this.withFrame({ successor: true, explicit: false, ...(focus ? { focus } : {}), ...(viewport ? { viewport } : {}) }, window, address.ref, cwd) : undefined;
+    if (this.fast && follow && focus && !snapshot.result.details.dom && command.action === "scroll" && command.unit === "wheel_detents") {
+      follow.wheel = { ...focus, dx:Number(command.delta_x ?? 0), dy:Number(command.delta_y ?? 0) };
+      follow.motionOnly = motionOnly;
+    }
     // A targeted page control can report a DOM diff without two viewport screenshots. Keep visual feedback
     // for points, canvas gestures, scrolling and untargeted keys. The worker still returns fresh refs.
     const domOnly = this.fast && command.target !== undefined && ["click", "fill", "type", "press", "check", "uncheck", "select"].includes(String(command.action));
     if (follow && window && snapshot.result.details.dom && !domOnly) {
-      const page = await this.pageShot(follow.session!, window, address.ref, signal);
+      if(motionOnly) {
+        const wheel=Array.isArray(command.events)?command.events[1]:undefined;
+        const revision=snapshot.result.details.dom.flowRevision;
+        if(!revision || !focus || wheel?.type!=="wheel" || !!wheel.dx===!!wheel.dy || snapshot.result.details.dom.dialog)
+          throw new ComputerRequestError("Use one explicit point and one wheel axis on a disposable page.");
+        follow={...follow,wheelRevision:revision,motionOnly:true,wheel:{...focus,dx:wheel.dx??0,dy:wheel.dy??0}};
+      }
+      const page = await this.pageShot(follow.session!, window, address.ref, signal,follow.wheelRevision);
+      if(motionOnly) {
+        if(!page || !this.grantsAuthority(address) || !focus)throw new ComputerRequestError("No current page baseline. Nothing sent.");
+        const size=await pngSize(page);
+        if(focus.x<0 || focus.x>=size.width || focus.y<0 || focus.y>=size.height || !this.grantsAuthority(address))
+          throw new ComputerRequestError("The wheel point is outside the current page.");
+      }
       if (page) follow = { ...follow, page };
     }
-    const result = await this.act(address, snapshot, value, cwd, signal);
+    this.checkCycle(cycle);
+    if(window)this.checkFresh(window);
+    const result = await this.act(address, snapshot, value, cwd, signal,follow?.wheelRevision);
+    if(window && cycle!==this.inputCycle)return this.interrupted(window,result);
     if (!follow || !window) return result;
-    return this.followUp(window, snapshot, result, follow, cwd, signal).catch(error => afterDispatchError(result, error));
+    const finished=await this.followUp(window, snapshot, result, follow, cwd, signal).catch(error => afterDispatchError(result, error));
+    return cycle===this.inputCycle?finished:this.interrupted(window,finished);
   }
 
   /** Dispatch one action against its observation: Playwright for DOM observations, CUA otherwise. */
-  private async act(address: Extract<ComputerAddress, { kind: "observation" }>, snapshot: Snapshot, value: string, cwd: string, signal?: AbortSignal): Promise<ComputerResult> {
+  private async act(address: Extract<ComputerAddress, { kind: "observation" }>, snapshot: Snapshot, value: string, cwd: string, signal?: AbortSignal,wheelRevision?:string): Promise<ComputerResult> {
     if (snapshot.result.details.dom) {
       if (address.hint !== undefined || !snapshot.target.window_ref)
         throw new ComputerRequestError("A page action takes its target in the command, not a native ref.");
@@ -1983,7 +2076,7 @@ export class ComputerResources {
       try { command = validateWebAction(commandObject(value)); }
       catch (error) { throw new ComputerRequestError(error instanceof Error ? error.message : String(error)); }
       this.retire(address.ref);
-      const result = await (await this.sessionFor(cwd, snapshot.target)).actDom(snapshot.target.window_ref, address.ref, command, signal);
+      const result = await (await this.sessionFor(cwd, snapshot.target)).actDom(snapshot.target.window_ref, address.ref, command, signal,wheelRevision);
       return result.details.dom ? this.remember({ window_ref: snapshot.target.window_ref }, result) : result;
     }
     if (!snapshot.target.window_ref) throw new ComputerRequestError("Display observations are readonly; choose a window overview for input.");
@@ -2009,8 +2102,8 @@ export class ComputerResources {
   }
 
   /** A Playwright screenshot of a browser window's page in CSS pixels, or undefined when it cannot be taken. */
-  private async pageShot(session: ComputerSession, window: string, observation: string, signal?: AbortSignal): Promise<Buffer | undefined> {
-    const shot = await session.webImage(window, observation, "page", undefined, signal, true).catch(() => undefined);
+  private async pageShot(session: ComputerSession, window: string, observation: string, signal?: AbortSignal,wheelRevision?:string): Promise<Buffer | undefined> {
+    const shot = await session.webImage(window, observation, "page", undefined, signal, true,wheelRevision).catch(() => undefined);
     const image = shot?.details.status === "observed" ? shot.content.find(block => block.type === "image") : undefined;
     return image?.type === "image" ? Buffer.from(image.data, "base64") : undefined;
   }
@@ -2033,17 +2126,46 @@ export class ComputerResources {
     // A cancelled call returns its receipt without capturing again.
     if (signal?.aborted) return result;
     const session = follow.session ?? await this.sessionFor(cwd, { window_ref: window });
-    let successor: ComputerResult | undefined, settled: StateDiff | undefined, crops: ComputerResult["content"] = [];
+    let successor: ComputerResult | undefined, settled: StateDiff | undefined, crops: ComputerResult["content"] = [], motion: ScrollMotion | undefined;
     if (status !== "refused") {
       if (result.details.dom) successor = result;
-      else ({ successor, diff: settled, crops } = await this.settle(window, session, before, follow.frame, signal, follow.focus, follow.viewport));
+      else ({ successor, diff: settled, crops, motion } = await this.settle(window, session, before, follow, signal, status === "delivered"));
+    }
+    if(follow.wheel && follow.wheelRevision && follow.page) {
+      const revision=follow.wheelRevision,id=successor?.details.observation_id;
+      const check=async()=>id && successor?.details.dom?.flowRevision===revision && session.canReadPageFrame(window) && !signal?.aborted
+        ? this.pageShot(session,window,id,signal,revision):undefined;
+      // Page receipts can precede the first paint. Require two consecutive matching
+      // displacements; a ticker elsewhere need not stop, and no wheel is retried.
+      const base=await decodeFrame(follow.page);
+      let previous:ScrollMotion|undefined;
+      for(let n=0;n<3;n++){
+        const sample=await check();
+        const now=scrollMotion(base,sample?await decodeFrame(sample):undefined,follow.wheel,"page");
+        if(!sample || (previous?.displacement_px!==undefined && previous.verdict===now.verdict && previous.displacement_px===now.displacement_px)) {
+          motion=now;break;
+        }
+        previous=now;
+      }
+      motion??=previous?.verdict==="unconfirmed"?previous:{verdict:"unconfirmed",direction:previous!.direction,reason:"unstable",space:"page"};
+    }
+    if (motion) {
+      result = { ...result, details:{...result.details,scroll_motion:motion} };
+      if (follow.motionOnly) {
+        // No authority against an unseen frame. A negative also requires inspection,
+        // not an implicit retry. Preserve diagnostic crops if the comparison failed.
+        this.retireWindow(window); this.needsRead.add(window);
+        const text:Content[] = motion.space==="page"?[{type:"text",text:"Wheel request finished. Read again before input."}]:result.content;
+        return { ...result, content:[...text,...crops],
+          details:{ ...result.details, dom:undefined, observation_id:undefined, successor:{reason:"Motion-only receipt. Read again before input."} } };
+      }
     }
     const after = successor?.details;
     const diff = before.result.details.dom && after?.dom ? diffDom(before.result.details.dom, after.dom)
       : settled ?? (before.result.details.ui && after?.ui ? diffUi(before.result.details.ui, after.ui) : undefined);
     if (diff?.kind === "dom" && this.fast && !follow.page)
       diff.note = [diff.note, "DOM only; pixels not compared. Read page-image for visual state."].filter(Boolean).join(" ");
-    if (diff && follow.page && after?.dom && after.observation_id) {
+    if (diff && follow.page && !follow.wheelRevision && after?.dom && after.observation_id) {
       const shot = await this.pageShot(session, window, after.observation_id, signal);
       if (shot) {
         const [a, b] = await Promise.all([decodeFrame(follow.page), decodeFrame(shot)]);
@@ -2070,9 +2192,13 @@ export class ComputerResources {
    * to STEADY_MS, so the change list shows the settled window rather than a frame in the middle of a repaint.
    * Captures keep the input observation's overview size so their pixels compare with it.
    */
-  private async settle(window: string, session: ComputerSession, before: Snapshot, frame: WindowFrame | undefined, signal?: AbortSignal, focus?: InputPoint, viewport?: PixelBox):
-    Promise<{ successor: ComputerResult; diff?: StateDiff; crops: ComputerResult["content"] }> {
+  private async settle(window: string, session: ComputerSession, before: Snapshot, follow: FollowUp, signal: AbortSignal | undefined, delivered:boolean):
+    Promise<{ successor: ComputerResult; diff?: StateDiff; crops: ComputerResult["content"]; motion?:ScrollMotion }> {
     const started = performance.now();
+    const {frame,viewport,focus,wheel}=follow;
+    let lastFrame:PixelFrame|undefined, stable=false, comparable=true;
+    const initial=before.result.details.state;
+    const captures=new Set([initial?.capture_id]);
     // Full-resolution captures continue at full resolution without changing the size of the image the agent saw.
     const full = !!frame && frame.size.maxLongEdge >= FULL_RESOLUTION;
     // A viewport compares only its own pixels, cut from full-resolution captures of the window.
@@ -2096,6 +2222,17 @@ export class ComputerResources {
       const captured = session.windowFrame(window);
       latest = captured && captured.observation_id === successor.details.observation_id ? await cut(captured.png) : undefined;
       const current: Capture = { ui: successor.details.ui, frame: latest ? await decodeFrame(latest) : undefined };
+      if (wheel) {
+        const b=successor.details.state;
+        const earlier=shellDesktop(initial?.virtual_desktop),later=shellDesktop(b?.virtual_desktop);
+        const desktop=earlier.status==="sampled" && later.status==="sampled" && earlier.on_current_desktop===true &&
+          later.on_current_desktop===true && !!earlier.desktop_id && earlier.desktop_id===later.desktop_id;
+        comparable &&= !!initial?.capture_id && !!b?.capture_id && !captures.has(b.capture_id) && desktop &&
+          !!initial.window_bounds && isDeepStrictEqual(initial.window_bounds,b.window_bounds) && initial.scale_factor===b.scale_factor &&
+          initial.pid===b.pid && initial.window_id===b.window_id && initial.window_title===b.window_title;
+        captures.add(b?.capture_id);
+      }
+      lastFrame=current.frame;
       diff = compareCaptures(baseline, current, context);
       if (!diff) break;
       diff.waited_ms = waited;
@@ -2106,7 +2243,7 @@ export class ComputerResources {
         continue;
       }
       const steady = previous && compareCaptures(previous, current);
-      if (steady && diffIsEmpty(steady)) break;
+      if (steady && diffIsEmpty(steady)) { stable=true; break; }
       // Don't chase a carousel or video for a second. Two different changed frames are not proof of
       // stability: flag the result, keep the latest capture, and leave the no-change grace period intact.
       if (waited >= STEADY_MS || (this.fast && options.granularity === "image" && previous && steady)) {
@@ -2115,7 +2252,15 @@ export class ComputerResources {
       previous = current;
     }
     if (scope && diff?.pixels) diff.pixels.space = "viewport";
-    return { successor, diff, crops: diff && first && latest ? await cropImages(first, latest, diff, successor) : [] };
+    let motion:ScrollMotion|undefined;
+    if (wheel) {
+      comparable &&= delivered && !signal?.aborted && successor.details.status==="observed";
+      const point=scope?viewportPoint(scope,wheel):wheel;
+      motion=scrollMotion(baseline.frame,comparable?lastFrame:undefined,{...wheel,...point},scope?"viewport":"window",
+        stable || (!!diff && diffIsEmpty(diff)));
+    }
+    const compact=follow.motionOnly && motion?.verdict==="matched";
+    return { successor, diff, motion, crops: !compact && diff && first && latest ? await cropImages(first, latest, diff, successor) : [] };
   }
 
   /**
@@ -2159,6 +2304,7 @@ export class ComputerResources {
    * walk with auto-waiting, then act on that element. `check`/`uncheck` act only when the state differs and confirm it.
    */
   private async locatorAction(window: string, session: ComputerSession, command: Record<string, unknown>, cwd: string, signal?: AbortSignal, follow?: FollowUp): Promise<ComputerResult> {
+    const cycle=this.inputCycle;
     const { target, timeout_ms: timeout, ...rest } = command;
     let selector: ParsedSelector;
     try { selector = nativeSelector(target); }
@@ -2172,6 +2318,7 @@ export class ComputerResources {
     const pointer = ["click", "double_click", "right_click", "hover", "check", "uncheck"].includes(action);
     // With a successor, the resolving walks also capture pixels: the last one is the pixel baseline of the action.
     const resolved = await this.resolveNative(window, session, selector, { timeout_ms: (timeout as number | undefined) ?? 5_000, enabled: action !== "hover", stable: pointer, visible: pointer, describe, pixels: follow?.successor }, signal);
+    this.checkCycle(cycle);
     const mode = this.getMode();
     if ("refused" in resolved) return { content: [{ type: "text", text: resolved.refused }], details: { status: "refused", mode, window_ref: window }, isError: true };
     const { element, observation } = resolved;
@@ -2191,8 +2338,10 @@ export class ComputerResources {
       window, observation.details.observation_id, cwd);
     const finish = (result: ComputerResult) => follow
       ? this.followUp(window, before, result, follow, cwd, signal).catch(error => afterDispatchError(result, error)) : Promise.resolve(result);
+    this.checkCycle(cycle);
     this.retire(observation.details.observation_id!);
     const result = await session.act(nativeCommand as Action, signal);
+    if(cycle!==this.inputCycle)return this.interrupted(window,result);
     const prefix = { type: "text" as const, text: `Target ${describe} resolved to ${named}.` };
     if ((action !== "check" && action !== "uncheck") || result.details.status !== "delivered") return finish({ ...result, content: [prefix, ...result.content] });
     // Like Playwright's check(): confirm the new state, and say so when the app did not change it.

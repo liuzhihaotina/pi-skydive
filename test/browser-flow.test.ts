@@ -1,4 +1,6 @@
 import { describe, expect, test, vi } from "vitest";
+import { HumanStop } from "../src/human-stop.ts";
+import { DesktopTakeover } from "../src/desktop-takeover.ts";
 import { WindowFlows, flowRequest, type FlowReply, type FlowTick, type FlowWorker } from "../src/window-flow.ts";
 import { ComputerResources, requireComputerAddress as at } from "../src/computer-resources.ts";
 import { ComputerSession, type Driver } from "../src/session.ts";
@@ -129,6 +131,22 @@ async function fixture(fast = true, revision: string | undefined = "rev") {
   const observation = await read();
   return { r, win, read, observation, request, driver, page, stop: () => { stopped = true; } };
 }
+
+test.each([0,1])("a desktop takeover after %i browser input(s) stops the next dispatch", async count=>{
+  const f=await fixture(),human=new HumanStop();let tick=13;
+  const guard=new DesktopTakeover(human,async()=>tick);guard.arm(tick);
+  Object.assign(f.driver,{takeover:guard});human.onStop(()=>{void f.r.revokeInput();});
+  f.request.mockImplementation(async(_op,step,signal)=>{
+    if((step.phase==="ready" && count===0) || (step.phase==="verify" && count===1))tick++;
+    return successful(step,signal);
+  });
+  const res=await f.r.flow({...search,observation:f.observation},cwd);
+  expect(human.takeover).toBe(true);expect(res.outcome).not.toBe("verified");
+  expect(f.request.mock.calls.filter(([,t])=>t.phase==="send")).toHaveLength(count);
+  expect(f.r.grantsAuthority(f.r.address(f.observation))).toBe(false);
+  human.resume();await expect(f.r.browserAction(f.win,cwd,{action:"reload"})).rejects.toThrow(/retired/);
+  await f.r.closeAll();
+});
 
 test("a current observation runs one authorized plan with one receipt and no extra snapshot", async () => {
   const f = await fixture();

@@ -34,6 +34,10 @@ public static class PiWindowIdentity {
     [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern IntPtr SendMessageTimeout(IntPtr h,uint msg,IntPtr count,System.Text.StringBuilder text,uint flags,uint timeout,out IntPtr result);
     [StructLayout(LayoutKind.Sequential)] struct Last { public uint size, tick; }
     [DllImport("user32.dll")] static extern bool GetLastInputInfo(ref Last info);
+    public static long InputTick() {
+        var last=new Last();last.size=(uint)Marshal.SizeOf(last);
+        return GetLastInputInfo(ref last)?(long)last.tick:-1L;
+    }
     [StructLayout(LayoutKind.Sequential)] struct Rect { public int left,top,right,bottom; }
     [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h,out Rect rect);
     [DllImport("user32.dll")] static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
@@ -129,6 +133,9 @@ try {
                 if ($value -ne 0) { $identity = $key + ':' + $owner + ':' + $value }
             }
             $reply = @{ identity = $identity }
+            if ($request.pulse -eq $true -and $null -ne $identity -and !$request.create) {
+                $reply.pulse = [PiWindowIdentity]::InputTick()
+            }
             if ($null -ne $request.draft -and $null -ne $identity -and !$request.create) {
                 $b = $request.bounds
                 $reply.draft = [PiWindowIdentity]::Draft($hwnd, $owner, [string]$request.draft, $b.x, $b.y, $b.width, $b.height, [string]$request.draft_kind)

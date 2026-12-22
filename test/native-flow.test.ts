@@ -5,6 +5,8 @@ import { ComputerSession, type Driver, type DriverResult } from "../src/session.
 import { ComputerResources, requireComputerAddress as address } from "../src/computer-resources.ts";
 import { readComputer } from "../src/provider.ts";
 import { WindowIdentity } from "../src/window-identity.ts";
+import { HumanStop } from "../src/human-stop.ts";
+import { DesktopTakeover } from "../src/desktop-takeover.ts";
 
 const cwd = "/native-flow-test", target = { pid: 450, window_id: 991 };
 const field = { role: "textbox", name: "Query" }, button = { role: "button", name: "Search" };
@@ -74,6 +76,16 @@ async function fixture() {
   const run = (extra = {}) => resources.flow({ action:"run", observation:initial.observation, steps:[fill, click], ...extra }, cwd);
   return { driver, config, resources, input, win, read, initial, run, released: () => released };
 }
+
+test("new human activity between two UIA actions stops invocation and invalidates the old capture",async()=>{
+  const f=await fixture(),human=new HumanStop();let n=0;
+  const guard=new DesktopTakeover(human,async()=>++n<=2?42:43);guard.arm(42);
+  Object.assign(f.driver,{takeover:guard});human.onStop(()=>{void f.resources.revokeInput();});
+  const result=await f.run();
+  expect(result.outcome).not.toBe("verified");expect(human.takeover).toBe(true);
+  expect(f.input.map(s=>s.operation)).toEqual(["set_value"]);expect(f.config.output).toBe("Idle");
+  expect(f.resources.grantsAuthority(f.resources.address(f.initial.observation))).toBe(false);
+});
 
 test("native flow spends the initial observation, uses fresh UIA tokens and checks the actual value", async () => {
   const f = await fixture();

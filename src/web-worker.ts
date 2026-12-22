@@ -588,7 +588,22 @@ function snapshotAfterAction(evaluation?: WebEvaluation) {
   return snapshot({}, evaluation).catch(throwPageActionUncertain);
 }
 
-async function act(action: WebAction & { frameId?: string }) {
+async function act(action: WebAction & { frameId?: string; wheelRevision?:string }) {
+  if (action.wheelRevision !== undefined) {
+    pageFrame=undefined;
+    const tab=current(), [move,wheel]=action.events??[];
+    const valid=()=>!!action.wheelRevision && action.wheelRevision===flowRevision() && tab===active;
+    if (!valid() || action.action!=="timeline" || action.events?.length!==2 || move?.type!=="move" || move.target ||
+        move.x===undefined || move.y===undefined || wheel?.type!=="wheel" || !!wheel.dx===!!wheel.dy || await pageBlocked(tab) || !valid())
+      throw Error("Preview or page changed; no wheel input sent.");
+    try {
+      await tab.page.mouse.move(move.x,move.y);
+      if (!valid() || await pageBlocked(tab) || !valid()) throw Error("Interrupted after positioning the pointer.");
+      await tab.page.mouse.wheel(wheel.dx??0,wheel.dy??0);
+      if(!valid())throw Error("Page changed during wheel input.");
+    } catch (error) { throwPageActionUncertain(error); }
+    return snapshotAfterAction();
+  }
   if (action.frameId !== undefined) return clickPageFrame(action);
   // Arbitrary page code and other input can change what a previous image shows.
   if (action.action !== "wait" && action.action !== "wait_load" && action.action !== "wait_download") pageFrame = undefined;
@@ -1036,8 +1051,13 @@ async function visualFrame(args: { origin:string; frameId?:string; point?:{ x:nu
   return { frame:shot.frame, png:shot.png };
 }
 
-async function screenshot({ target, highlight, css }: { target?: WebTarget; highlight?: boolean; css?: boolean }) {
+async function screenshot({ target, highlight, css, wheelRevision }: { target?: WebTarget; highlight?: boolean; css?: boolean; wheelRevision?:string }) {
   const tab = current(), page = idle(tab);
+  const bound=async()=>{
+    if(wheelRevision!==undefined && (!wheelRevision || !css || target || await pageBlocked(tab) || tab!==active || flowRevision()!==wheelRevision))
+      throw Error("The wheel observation belongs to a changed page.");
+  };
+  if(wheelRevision!==undefined)await bound();
   let box;
   let png: Buffer;
   let derive: Derive | undefined;
@@ -1057,6 +1077,7 @@ async function screenshot({ target, highlight, css }: { target?: WebTarget; high
     if (plain) { png = plain.png; derive = { ...plain.derive, css: true }; }
     else png = await page.screenshot({ timeout: 10_000, scale: "css" });
   } else png = await page.screenshot({ timeout: 10_000 });
+  if(wheelRevision!==undefined)await bound();
   return { url: page.url(), title: tab.title, png: png.toString("base64"), ...(box ? { box } : {}), ...(derive ? { derive } : {}) };
 }
 

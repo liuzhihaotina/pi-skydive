@@ -27,6 +27,15 @@ test("gap totals exclude lead-in, overlap, trailing time and unfinished work",()
   expect(meter.report()).toContain("1 reads, 0 scans; 0 between-tool gaps totalling 0 ms");
 });
 
+test("first-output intervals count only paired text or tool starts, not reasoning or retries",()=>{
+  let t=0;const meter=new ComputerStats(()=>t);meter.start();meter.turn();meter.request();
+  t=8;meter.update("thinking_delta");t=10;meter.update("toolcall_start");t=16;meter.update("text_delta");
+  t=24;meter.begin("c","computer_scroll");t=70;meter.end("c",false);
+  meter.turn();t=75;meter.request();t=89;meter.request();t=109;meter.update("text_delta");
+  t=118;meter.settle(false);expect(meter.report()).toContain("2/3 paired (1 text), mean 15 ms, longest 20 ms");
+  expect(meter.report()).toContain("Before first computer tool: 24 ms; after last: 48 ms");
+});
+
 test("abort is not completion; no provider hook is not an inference count of zero",()=>{
   const r=new ComputerStats();r.start();r.begin("x","computer_read");r.settle(true);
   expect(r.report()).toContain("aborted");expect(r.report()).toContain("1 unfinished");expect(r.report()).toContain("not exposed");
@@ -44,6 +53,7 @@ test("stats listens only to lifecycle metadata and never inspects or changes pro
   const forbidden=()=>{throw Error("private contents accessed");};
   callbacks.get("agent_start")!({});callbacks.get("turn_start")!({});
   expect(callbacks.get("before_provider_request")!({get payload(){return forbidden();}})).toBeUndefined();
+  callbacks.get("message_update")!({get message(){return forbidden();},assistantMessageEvent:{type:"text_delta",get delta(){return forbidden();}}});
   const e={toolCallId:"id",toolName:"computer_route",isError:false,get args(){return forbidden();},get result(){return forbidden();}};
   callbacks.get("tool_execution_start")!(e);callbacks.get("tool_execution_end")!(e);callbacks.get("agent_settled")!({aborted:false});
   await callbacks.get("computer-stats")!({});expect(report).toContain("1 routed");

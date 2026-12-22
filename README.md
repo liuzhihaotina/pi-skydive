@@ -14,7 +14,7 @@ Pi Skydive is an experimental Windows desktop and browser automation extension f
 
 ## What changed
 
-V1–V14 are development milestones, not upstream npm releases. Reading text or locating a control does not grant permission to click it. A `delivered` receipt confirms delivery, not that the application did what the user intended.
+V1–V15 are development milestones, not upstream npm releases. Reading text or locating a control does not grant permission to click it. A `delivered` receipt confirms delivery, not that the application did what the user intended.
 
 | Stage | Change | Results and limits |
 | --- | --- | --- |
@@ -32,6 +32,7 @@ V1–V14 are development milestones, not upstream npm releases. Reading text or 
 | V12 | Locate printed labels and supported icons by Windows OCR and relative position with [`computer_vision`](src/visual-semantic.ts). Recheck the entire region before clicking. | Correct clicks in 9/9 Windows and 6/6 Chrome canvas cases; no clicks in 12 negative cases. |
 | V13 | Select DOM, UIA or explicitly scoped visual input before dispatch with [`computer_route`](src/window-route.ts). Add [`/computer-stats`](src/computer-stats.ts). | Across 6 controlled surfaces with 6 runs each, 36/36 single clicks were verified. No input occurred in 20 negative cases. No route switching after an uncertain dispatch. |
 | V14 | Read up to 10 regions from one screenshot or open up to 6 pre-approved, read-only previews with [`computer_scan`](src/visual-scan.ts). | 24/24 records verified on English canvases and Chinese HTML in Chrome and Edge. No clicks in 10 pre-dispatch rejection cases; no replays in 16 interrupted cases. |
+| V15 | [Check scroll direction](src/scroll-motion.ts), [detect conflicting delivery evidence](src/action-capability.ts), and [stop pending input on desktop activity](src/desktop-takeover.ts). | 24/24 native wheel movements and 8/8 browser movements matched the fixture logs. The takeover check uses an OS timestamp, not a continuous hook. |
 
 ## Benchmarks
 
@@ -48,10 +49,12 @@ Tests ran on Windows 11 x64 with Node.js 24.16.0 and Windows CUA 0.73.6, using W
 | WinForms: fill, submit, wait and select | Initial V4 → lightweight identity and readiness checks | 6 | 1,929.5 ms | 721.0 ms | **62.6%** |
 | Write 150 characters to a standard edit control | Plain UIA → V9 UIA with readback | 6 | 208.0 ms | 183.4 ms | **11.8%** |
 | 10 short labels on the same screenshot | V14 individual reads → V14 batch | 6 | 275.1 ms | 97.7 ms | **64.5%** |
+| WinForms wheel, window and viewport | V15 normal feedback → `motion_only` | 12 | 126.35 ms | 109.00 ms | **13.7%** |
 
 - V1 includes identity checks, input, sampling and pixel comparison, excluding the initial read. Sending the key itself went from 9.1 to 8.7 ms. Most of the savings came from skipping redundant UIA walks.
 - V2 used an animated local page with a search field and 280 links, not a public website. V4 includes a 340 ms simulated wait. V9 disabled the input method editor only in the fixture's edit control, not system-wide.
 - Both V14 strategies used the same screenshot, excluding the initial read. The first batch call took 1,030.5 ms including OCR startup. Each strategy checked 60 labels; this is not an accuracy estimate for dense multilingual pages.
+- V15 compares two feedback modes, not two releases. Both use the same displacement check. Each arm had 8 window and 4 viewport trials, excluding the initial read. Median image attachments fell from 3 to 0 on matched compact results. Local captures still occur. This does not measure model latency. [Native test](test/live/scroll-motion.live.ts) · [Browser test](test/live/page-motion.live.ts)
 
 ### Three detail panels: model round trips vs. local execution
 
@@ -85,7 +88,7 @@ pi.cmd --no-session --no-extensions -e builtin:tool-search -e builtin:codemode -
 - Check `/computer-mode` before use. Start with `/computer-mode safe` and a disposable window. The fast mode grants no additional rights. When the emergency stop is enabled, press Esc three times within one second to stop input. Safe mode limits window ownership; it is not an OS sandbox.
 - `PI_COMPUTER_USE_FAST=1` enables the experimental tools. Turning it off does not revert all underlying fixes. `/computer-stats` reports the last settled run, tool time and gaps between calls. Gaps may include scheduling, network delays, other tools and user pauses.
 - On an existing personal window, `computer_scan` can only read scoped regions with the required permission and claim. Automatic previews are limited to disposable pages opened by this session. Never batch sign-in, sending, payments, approvals or account changes. Check important OCR values against the image.
-- Local validation passed `npm run typecheck`, **946 unit tests across 52 relevant files** and 4 live regression files. This is not the entire CI suite or proof of universal app support. Native Windows background point clicks may still return `unknown`; browser success does not resolve that limitation.
+- Local validation passed `npm run typecheck`, **1,043 unit tests across 57 relevant files** and 4 live regression files. This is not the entire CI suite or proof of universal app support. Native Windows background point clicks may still return `unknown`; browser success does not resolve that limitation.
 
 ---
 

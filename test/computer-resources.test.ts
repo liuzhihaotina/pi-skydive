@@ -8,6 +8,8 @@ import { computerAction, computerEffect, presentComputerResult } from "../src/pr
 import { ComputerSession, type ComputerMode, type Content, type Driver, type DriverResult } from "../src/session.ts";
 import { DesktopActivity, type ActivityConnection, type DesktopActivityMessage } from "../src/desktop-activity.ts";
 import { VisualSettings } from "../src/native-visuals.ts";
+import { HumanStop } from "../src/human-stop.ts";
+import { DesktopTakeover } from "../src/desktop-takeover.ts";
 
 const cwd = "/synthetic-computer-fixture";
 const address = requireComputerAddress;
@@ -589,6 +591,50 @@ test("a click on a ref goes through UI Automation only, and no pattern means inp
   expect(sent[1]).not.toHaveProperty("uia_only");
 });
 
+test.each(["before", "during", "in-flight-stop", "missing"])("desktop handover %s blocks stale actions and dependent input", async kind => {
+  const f=await fixture("windows"), human=new HumanStop();
+  let tick:number|undefined=101;
+  const guard=new DesktopTakeover(human,async()=>tick);
+  Object.assign(f.driver,{takeover:guard});human.onStop(()=>{void f.resources.revokeInput();});
+  const prior=await f.read(["image"]);guard.arm(tick);
+  if(kind==="before")tick++;
+  if(kind==="missing")tick=undefined;
+  f.afterInput(()=>{
+    if(kind==="during")tick=105;
+    if(kind==="in-flight-stop"){human.stop();human.resume();}
+  });
+  const plan=typePlan({window:f.window.source,text:"sample",submit:true});
+  const r=await f.resources.input(f.window,cwd,plan);
+  const started=kind==="during" || kind==="in-flight-stop";
+  expect(f.inputs().length).toBe(started?1:0);expect(r.details.status).toBe(started?"unknown":"refused");
+  expect(computerEffect(r)).toBe(started?"unknown":"not-applied");
+  expect(r.details.successor?.observation_id).toBeUndefined();expect(f.resources.grantsAuthority(prior.observation)).toBe(false);
+  if(kind!=="missing"){
+    expect(human.generation).toBe(1);human.resume();
+    await expect(f.resources.input(f.window,cwd,plan)).rejects.toThrow(/retired/);
+    expect(f.inputs().length).toBe(started?1:0);
+    expect((await f.read(["image"])).result.details.status).toBe("observed");
+  }
+});
+
+test("a guarded agent run ending spends its old image before a new request can use it",async()=>{
+  const f=await fixture("windows"),human=new HumanStop();
+  Object.assign(f.driver,{takeover:new DesktopTakeover(human,async()=>42)});
+  const prior=await f.read(["image"]);await f.resources.finishTurn(false);
+  expect(f.resources.grantsAuthority(prior.observation)).toBe(false);
+  await expect(f.resources.input(f.window,cwd,pressPlan({window:f.window.source,key:"space"}))).rejects.toThrow(/retired/);
+  expect(f.inputs()).toEqual([]);
+});
+
+test("a stop and resume while the typed tool waits for its owner never consumes a newer read",async()=>{
+  const f=await fixture("windows");await f.read(["image"]);
+  const old=f.resources.input(f.window,cwd,pressPlan({window:f.window.source,key:"space"}));
+  void f.resources.revokeInput();await expect(old).rejects.toThrow(/interrupted|retired/);
+  expect(f.inputs()).toEqual([]);await f.read();
+  expect((await f.resources.input(f.window,cwd,pressPlan({window:f.window.source,key:"space"}))).details.status).toBe("delivered");
+  expect(f.inputs()).toHaveLength(1);
+});
+
 test("a busy UIA pixel click with an unverified effect is not retried in the foreground", async () => {
   const f = await fixture("windows");
   const view = await f.read(["image"]);
@@ -601,6 +647,35 @@ test("a busy UIA pixel click with an unverified effect is not retried in the for
   expect(computerEffect(result)).toBe("unknown");
   expect(f.resources.grantsAuthority(view.observation)).toBe(false);
   expect(result.details.successor?.observation_id).toBeDefined();
+});
+
+// A refusal in one field cannot override evidence that the user might already see the effect.
+test.each([
+  { status: "refused", effect: "unverifiable" }, { status: "partial", effect: "refused" },
+  { status: "refused", delivered: true }, { status: "refused", attempted: true, effect: "unknown" },
+  { status: "refused", effect: "confirmed" }, { status: "delivered", effect: "refused" },
+  { effect: "refused", delivered_prefix: 1 }, { status: "refused", attempted_axes: ["x"] },
+  { status: "refused", delivery: { mode: "background", attempted: true } }, { delivered: "false" },
+])("conflicting background receipt %j stops after one dispatch", async fields => {
+  const f = await fixture("windows"), view = await f.read(["image"]);
+  f.setOutcome((_name, args) => args.delivery_mode === "background" ? { isError: true, content: [],
+    structuredContent: { code: "background_unavailable", ...fields, escalation: { recommended: "foreground" } } }
+    : { content: [], structuredContent: { effect: "confirmed" } });
+  const result = await f.resources.input(f.window, cwd, clickPlan({window: f.window.source, x:100, y:70}));
+  expect(f.inputs()).toHaveLength(1);
+  expect(result.details.status).toBe("unknown");
+  expect(result.details.action_attempts).toMatchObject([{outcome:"unknown", requested_delivery:"background"}]);
+  expect(computerEffect(result)).toBe("unknown");
+  expect(f.resources.grantsAuthority(view.observation)).toBe(false);
+  expect(result.details.action_capability?.foreground).not.toBe("suggested");
+});
+
+test("an occluded partial type cannot dispatch either a retry or its dependent Enter", async () => {
+  const f=await fixture("windows"); await f.read();
+  f.setOutcome({content:[],structuredContent:{code:"background_occluded",status:"refused",delivered_prefix:2}});
+  const result=await f.resources.input(f.window,cwd,typePlan({window:f.window.source,text:"abc",submit:true}));
+  expect(f.inputs().map(([name])=>name)).toEqual(["type_text"]);
+  expect(result.details.status).toBe("unknown");
 });
 
 test("a window that refuses background input gets the action with the focus taken, and says so", async () => {
@@ -676,7 +751,8 @@ test("points and keys go to the window in the background; foreground: true takes
     ...(name === "click" ? { route: "posted", delivery: { mode: args.delivery_mode } } : {}) } }));
   await f.read();
   const clicked = await f.resources.input(f.window, cwd, clickPlan({ window: f.window.source, x: 100, y: 70 }));
-  expect(clicked.content[0]).toMatchObject({ type: "text", text: expect.stringContaining("repeat the action with foreground: true") });
+  expect(presentComputerResult(clicked)).toContain("got this input in the background");
+  expect(presentComputerResult(clicked)).not.toContain("repeat the action with foreground: true");
   await f.resources.input(f.window, cwd, pressPlan({ window: f.window.source, key: "ctrl+s" }));
   await f.resources.input(f.window, cwd, typePlan({ window: f.window.source, text: "hi" }));
   await f.resources.input(f.window, cwd, scrollPlan({ window: f.window.source, delta_y: 2 }));

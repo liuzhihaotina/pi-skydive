@@ -54,6 +54,9 @@ For a known, trusted local `.docx` intended for WPS Office, use `computer_popup`
 
 ## Check
 
+- Fast trial: for an authorized single-axis wheel at a native Windows point or an explicit CSS point on a disposable page with a current DOM read, `motion_only:true` suppresses images on confirmed motion. Check `scroll_motion.verdict` separately from delivery. `matched` is visual displacement, not proof of destination. `opposite`, `unconfirmed` or no evidence: stop and inspect; do not replay. Compact results need a fresh read before more input. Use normal feedback if the new contents matter.
+- If the desktop input clock changes unexpectedly, stop. Let the human resume explicitly via `/computer-mode`, then read again. A pause, resume or new agent run does not authorize an old plan. No switching to another tool or desktop to get around a refusal.
+
 - Read the receipt before the next step. `delivered` is not proof the app responded; check the change list and verify the intended effect separately.
 - On `unknown`, stop input and read the target to establish what happened; do not replay to get confirmation. A clean refusal means validation or only refused attempts, with no earlier step delivered or unknown. Correct a stale or ambiguous target, but respect safety refusals. An independent check that establishes no effect may justify a different route for this action, if safe.
 - Check success in the app's own state where it has one, such as a page's component state or a level counter, not in a title or a screenshot.

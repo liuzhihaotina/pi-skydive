@@ -62,6 +62,7 @@ export default async function computerUse(pi: ExtensionAPI): Promise<void> {
       const escapeStop = await scopedEscapeStop();
       if (escapeStop !== undefined) config.escapeStop = escapeStop;
       const driver = new McpDriver(config, undefined, visuals, humanStop, sessionLabel);
+      if (process.env.PI_COMPUTER_USE_FAST === "1") driver.enableTakeover();
       overviewKernel = driver.overviewKernel ?? "lanczos3";
       session = new ComputerSession(driver, getMode, () => images.settings(), undefined,
         driver.platform === "windows" ? (options, signal) => WebBrowser.launch({ ...options, interop: config.interop }, signal) : undefined,
@@ -82,7 +83,7 @@ export default async function computerUse(pi: ExtensionAPI): Promise<void> {
     return result;
   }, openSandbox, connectMachine, getMode);
   if (provider.resources.fast) registerComputerStats(pi);
-  cancelWork = () => provider.resources.cancelFlows();
+  cancelWork = () => provider.resources.revokeInput();
   canEnterSafe = () => !provider.resources.hasUnapprovedAgentBrowser();
   // Every extension has loaded by session_start, so an IDE that accepts the provider has done so by now.
   let registered = false;
@@ -99,9 +100,9 @@ export default async function computerUse(pi: ExtensionAPI): Promise<void> {
       pi.setActiveTools([...active, "tool_search"]);
   });
   // A flow may outlive its starting tool call, never a human stop or the agent turn that started it.
-  const releaseStop = humanStop.onStop(() => { void provider.resources.cancelFlows(); });
+  const releaseStop = humanStop.onStop(() => { void provider.resources.revokeInput(); });
   pi.on("agent_settled", async event => {
-    await provider.resources.cancelFlows();
+    await provider.resources.finishTurn(event.aborted);
     if (event.aborted) await provider.resources.interruptDesktopActivities();
   });
   // Copilot's Responses route makes every optional field of a tool with unsaid strictness required (LPT-975).

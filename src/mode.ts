@@ -16,10 +16,11 @@ export function registerComputerMode(pi: ExtensionAPI, clearFrame: () => Promise
   };
   humanStop.onStop(() => {
     show();
-    ui?.notify("Computer use stopped: Escape was pressed three times. Agent input on your desktop is off; /computer-mode safe or /computer-mode yolo turns it on again.", "warning");
+    const reason = humanStop.takeover ? "Desktop input changed during automation. A person may have taken control." : "Escape was pressed three times.";
+    ui?.notify(`Computer use stopped: ${reason} Agent input on your desktop is off; /computer-mode safe or /computer-mode yolo turns it on again.`, "warning");
     // Steer a running turn, or wait for the next one: the agent must not keep planning desktop input.
     pi.sendMessage({ customType: "computer-use-stop", display: true,
-      content: "The human pressed Escape three times and stopped computer use on their desktop. Every computer action on it is refused until they turn it on again with /computer-mode. Do not retry or work around it; tell the human what you were doing and wait." },
+      content: `${reason} Every computer action on this desktop is refused until the human turns it on again with /computer-mode. Do not retry or work around it; tell the human what you were doing and wait.` },
     { deliverAs: "steer" });
   });
   const restore = async (ctx: ExtensionContext) => {
@@ -61,7 +62,7 @@ export function registerComputerMode(pi: ExtensionAPI, clearFrame: () => Promise
     }
     show(ctx);
     if (humanStop.stopped) {
-      ctx.ui.notify(`Computer mode: STOPPED by Escape (${mode.toUpperCase()} when on). /computer-mode safe or /computer-mode yolo turns it on again.`, "warning");
+      ctx.ui.notify(`Computer mode: STOPPED by ${humanStop.takeover?"desktop activity":"Escape"} (${mode.toUpperCase()} when on). /computer-mode safe or /computer-mode yolo turns it on again.`, "warning");
       return;
     }
     ctx.ui.notify(`Computer mode: ${mode.toUpperCase()}${resumed ? ", on again" : ""}. ${mode === "safe" ? "Only session-opened windows are allowed." : "Desktop-wide UI access is allowed."} Not an OS sandbox.`, "info");

@@ -18,7 +18,7 @@ import { nativeInput, requestedInputTime, validateInput, type InputCommand, type
 import { notifyWindowObserver, notifyHighlight, shownTypedText, type WindowObserver, type HighlightResult, type HighlightMark } from "./native-visuals.ts";
 import { screenRect, elementRegion, windowImageMapping, windowRegion, nativeClickPoint, type ScreenRect } from "./highlight-geometry.ts";
 import { observationSource, sourceIdentity, type ObservationSource, type SourceIdentity, type NativePlatform } from "./observation-source.ts";
-import { actionCapability, type ActionCapability } from "./action-capability.ts";
+import { actionCapability, backgroundDisposition, type ActionCapability } from "./action-capability.ts";
 import { browserAttempt, nativeAttempt, type ActionAttempt } from "./action-attempt.ts";
 import type { FlowReply, FlowTick } from "./window-flow.ts";
 import type { NativeFlow } from "./native-flow.ts";
@@ -117,6 +117,7 @@ export interface Driver {
   windowClaims?: boolean;
   /** The human has stopped further input on this desktop. */
   readonly inputStopped?: boolean;
+  readonly takeover?: import("./desktop-takeover.ts").DesktopTakeover;
   /** The name other agents see on a window this session holds. */
   holder?(): string;
   /** Human-only native presentation, owned by this driver and never an input route. */
@@ -220,6 +221,8 @@ export interface ComputerResult {
     source_identity?: SourceIdentity;
     action_capability?: ActionCapability;
     action_attempts?: ActionAttempt[];
+    /** Motion evidence never upgrades native input delivery to business verification. */
+    scroll_motion?: import("./scroll-motion.ts").ScrollMotion;
     agent_image?: Record<string, unknown>;
     page_frame?: PageFrame;
     highlight?: HighlightResult;
@@ -584,6 +587,23 @@ export class ComputerSession {
       details: { ...result.details, ...(grant.waitedMs >= LEASE_NOTE_MS ? { input_wait_ms: grant.waitedMs } : {}), ...(held ? { input_held: held } : {}) } };
   }
 
+  private inputCycle = 0;
+  /** Synchronously invalidate queued input. Resuming cannot revive a previous grant. */
+  revokeInput(): string[] {
+    this.inputCycle++;
+    this.driver.takeover?.reset();
+    for (const entry of this.entries.values()) {
+      entry.observation=undefined; entry.frame=undefined; entry.dom=undefined; entry.detail=undefined;
+      entry.windowState=undefined; entry.seen=undefined;
+    }
+    return [...this.entries.keys()];
+  }
+  get guardsDesktop() { return this.driver.takeover !== undefined; }
+  private async undisturbed(entry:WindowEntry,cycle:number,ownForeground=false) {
+    const valid=()=>cycle===this.inputCycle && !this.driver.inputStopped && this.entries.get(entry.ref)===entry && this.inputAllowed(entry);
+    if(!valid())return false;
+    return (!this.driver.takeover || await this.driver.takeover.check(entry.target,entry.identity,ownForeground)) && valid();
+  }
   private inputAllowed(entry: WindowEntry): boolean {
     return this.allowed(entry) && !(entry.pendingApproval && this.getMode() === "safe");
   }
@@ -1771,7 +1791,7 @@ export class ComputerSession {
   }
 
   /** Playwright screenshot of the page viewport, one element, or the viewport with that element highlighted. */
-  webImage(ref: string, id: string | undefined, kind: "page" | "crop" | "highlight", target?: WebTarget, signal?: AbortSignal, css = false): Promise<ComputerResult> {
+  webImage(ref: string, id: string | undefined, kind: "page" | "crop" | "highlight", target?: WebTarget, signal?: AbortSignal, css = false, wheelRevision?:string): Promise<ComputerResult> {
     return this.queue(async () => {
       const entry = await this.webEntry(ref, signal);
       if (!("ref" in entry)) return entry;
@@ -1779,7 +1799,7 @@ export class ComputerSession {
       if (id !== undefined && entry.dom?.id !== id) return this.result("refused", "This DOM observation is no longer current. Read the window with dom again.", undefined, this.addressed(entry));
       try {
         const shot = await entry.web!.request<{ url: string; title: string; png: string; box?: unknown; derive?: Derive }>("screenshot",
-          { ...(target ? { target } : {}), highlight: kind === "highlight", ...(css ? { css } : {}) }, signal);
+          { ...(target ? { target } : {}), highlight: kind === "highlight", ...(css ? { css } : {}), ...(wheelRevision?{wheelRevision}:{}) }, signal);
         const plain = Buffer.from(shot.png, "base64");
         const bytes = shot.derive ? await derivedPng(plain, shot.derive) : plain;
         if (bytes.length < 24 || !bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) throw Error("Playwright did not return a PNG.");
@@ -1798,13 +1818,16 @@ export class ComputerSession {
   }
 
   /** Run one Playwright action against the current DOM observation and return the next snapshot. */
-  actDom(ref: string, id: string, action: WebAction, signal?: AbortSignal): Promise<ComputerResult> {
+  actDom(ref: string, id: string, action: WebAction, signal?: AbortSignal, wheelRevision?:string): Promise<ComputerResult> {
+    const cycle=this.inputCycle;
     return this.queue(async () => {
       const entry = await this.webEntry(ref, signal);
       if (!("ref" in entry)) return entry;
       if (entry.dom?.id !== id) return this.result("refused", "This DOM observation is no longer current. Read the window with dom again; nothing was sent.", undefined, this.addressed(entry));
       const description = `${action.action}${action.target && action.action !== "evaluate" ? " after its actionability checks" : ""}`;
-      return this.dispatchPageAction(entry, action, signal, undefined, `Playwright performed ${description}. Check the fresh snapshot below for the application's response.`);
+      if(wheelRevision && (entry.dom.page.flowRevision!==wheelRevision || !this.canReadPageFrame(ref)))
+        return this.result("refused","Wheel target expired. Read the disposable page again.");
+      return this.dispatchPageAction(entry, action, signal, undefined, `Playwright performed ${description}. Check the fresh snapshot below for the application's response.`,cycle,wheelRevision);
     });
   }
 
@@ -1814,28 +1837,32 @@ export class ComputerSession {
    * the page's next snapshot as a new observation.
    */
   actPage(ref: string, action: WebAction, signal?: AbortSignal, frameId?: string): Promise<ComputerResult> {
+    const cycle=this.inputCycle;
     return this.queue(async () => {
       const entry = await this.webEntry(ref, signal);
       if (!("ref" in entry)) return entry;
       if (!this.allowed(entry)) return this.denied(ref);
       return this.dispatchPageAction(entry, action, signal, frameId,
-        `Playwright performed ${frameId ? "a page-image click" : action.action}. Check the fresh snapshot below for the page's response.`);
+        `Playwright performed ${frameId ? "a page-image click" : action.action}. Check the fresh snapshot below for the page's response.`,cycle);
     });
   }
 
   private async dispatchPageAction(entry: WindowEntry, action: WebAction, signal: AbortSignal | undefined, frameId: string | undefined,
-    message: string): Promise<ComputerResult> {
+    message: string, cycle:number, wheelRevision?:string): Promise<ComputerResult> {
+    if(!await this.undisturbed(entry,cycle) || signal?.aborted)return this.result("refused","Desktop activity, authorization or input generation changed. Stop; nothing dispatched.");
     entry.dom = undefined; entry.windowState = undefined; entry.observation = undefined; entry.detail = undefined;
     const label = frameId ? "click" : presentationAction(action), typedText = presentationDetail(action);
     const evidence = (outcome: ActionAttempt["outcome"]) => ({ action_attempts: [browserAttempt(action, frameId, outcome)] });
     let workerReplied = false;
     try {
-      const page = await entry.web!.page("act", frameId ? { ...action, frameId } : action, signal);
+      const command=wheelRevision ? { ...action, wheelRevision } : frameId ? { ...action,frameId } : action;
+      const page = await entry.web!.page("act", command, signal);
       workerReplied = true;
+      if (!await this.undisturbed(entry,cycle) || signal?.aborted) return this.result("unknown", "Interrupted after page input; no replay.",undefined,evidence("unknown"));
       if (typeof page?.snapshot !== "string") throw new Error("The browser worker returned an invalid DOM snapshot.");
       const observed = this.webObservation(entry, page);
       await this.activity(entry, { kind: "action" }, signal, undefined, "delivered", label, typedText);
-      if (!this.allowed(entry) || signal?.aborted) return this.result("unknown",
+      if (!this.allowed(entry) || cycle!==this.inputCycle || signal?.aborted) return this.result("unknown",
         "Action completed, but access ended or cancellation arrived; DOM withheld. Do not replay blindly.", undefined, evidence("unknown"));
       return this.result("delivered", message, undefined,
         { ...this.addressed(entry), observation_id: observed.id, dom: observed.page, ...evidence("delivered") });
@@ -1975,12 +2002,12 @@ export class ComputerSession {
       const params: PageDraft = { revision, ref: req.target, action: write ? "auto" : "check", text: req.text, before: req.before ?? "" };
       entry.dom = undefined; entry.observation = undefined; entry.detail = undefined; entry.windowState = undefined; entry.frame = undefined;
       if (write) await this.activity(entry, { kind: "action" }, signal, undefined, undefined, "fill");
-      if (!live() || await this.current(ref) !== entry || !live()) throw Error("Permission or window changed.");
+      if (!live() || await this.current(ref) !== entry || (write && !await this.undisturbed(entry,this.inputCycle)) || !live()) throw Error("Permission or window changed.");
       const unknown: PageDraftResult = { outcome: "unknown", samples: 0, attempted: write, delivered: false, reason: "Interrupted page operation. Do not replay." };
       let result: PageDraftResult;
       try {
         result = await browser.request<PageDraftResult>("draft", params, signal, 5000);
-        if (!live() || await this.current(ref) !== entry || !live() || !result || (!write && result.attempted) ||
+        if (!live() || await this.current(ref) !== entry || (write && !await this.undisturbed(entry,this.inputCycle)) || !live() || !result || (!write && result.attempted) ||
             (result.outcome === "verified" && (result.observed_units !== req.text.length || result.samples < 2 ||
               result.attempted !== result.delivered || !result.route))) result = unknown;
       } catch { result = unknown; }
@@ -2132,10 +2159,11 @@ export class ComputerSession {
       if (!("point" in decision)) return decision;
       if (!allowed() || tick.phase !== "send" || task.tick.step.action?.action !== "click") return { state:"stop", reason:"Visual input refused." };
       await this.activity(entry, { kind:"action" }, signal, undefined, undefined, "click");
-      if (!allowed() || await this.current(ref) !== entry || !allowed()) return { state:"stop", reason:"Window changed before click." };
+      if (!allowed() || await this.current(ref) !== entry || !await this.undisturbed(entry,this.inputCycle) || !allowed())
+        return { state:"stop", reason:"Window or desktop activity changed before click." };
       const reply = await entry.web.request<FlowReply>("visualFrame", { origin, frameId:shot.frame.id, point:decision.point,
         ...(tick.locked ? { relocated:true } : {}), ...(task.routed ? {routed:true} : {}), ...(task.preview ? {preview:true} : {}) }, signal, remaining());
-      return allowed() ? reply : { state:"unknown", reason:"The page click may have landed." };
+      return allowed() && await this.undisturbed(entry,this.inputCycle) && allowed() ? reply : { state:"unknown", reason:"The page click may have landed." };
     });
   }
 
@@ -2159,8 +2187,10 @@ export class ComputerSession {
       if (sending) await this.activity(entry, { kind: "action" }, signal, undefined, undefined, tick.step.action?.action);
       signal.throwIfAborted();
       if (this.driver.inputStopped || !this.inputAllowed(entry)) return { state: "stop", reason: "Permission revoked." };
+      if (sending && (!await this.undisturbed(entry,this.inputCycle) || signal.aborted))
+        return {state:"stop",reason:"Desktop activity changed before dispatch."};
       const result = await entry.web.request<FlowReply>("flow", tick, signal, tick.budget);
-      if (signal.aborted || !this.inputAllowed(entry)) return { state: "unknown", reason: "Observation or input interrupted." };
+      if (signal.aborted || !this.inputAllowed(entry) || (sending && !await this.undisturbed(entry,this.inputCycle))) return { state: "unknown", reason: "Observation or input interrupted." };
       return result;
     });
   }
@@ -2528,6 +2558,7 @@ export class ComputerSession {
   }
   /** Consume one admitted window state for explicit restore and activation; never capture, inject input or replay. */
   restoreWindow(ref: string, id: string, signal?: AbortSignal): Promise<ComputerResult> {
+    const cycle=this.inputCycle;
     return this.queue(async () => {
       const entry = this.entries.get(ref), observed = entry?.windowState;
       if (!entry || !observed || observed.id !== id) return this.result("refused", "Retired or missing window state. Read a new state before restore.");
@@ -2542,6 +2573,7 @@ export class ComputerSession {
         if (!this.driver.windowRestore) return this.result("refused", "Native restore is unavailable. Ask the user to restore manually; no input fallback.");
         // Activation takes the foreground, so a restore waits for this session's input turn on a shared desktop.
         return await this.leased(signal, async () => {
+          if(!await this.undisturbed(entry,cycle) || signal?.aborted)return this.result("refused","Desktop input changed before restore.");
           dispatched = true;
           const native = await this.driver.call("restore_window", { ...entry.target, state_id: observed.nativeId }, signal);
           const status = windowRestoreStatus(native.structuredContent, entry.target, observed.nativeId, native.isError === true);
@@ -2549,7 +2581,7 @@ export class ComputerSession {
           // Keep the native receipt even when this final identity check fails or throws.
           let current = false;
           try { current = !!await this.current(ref, signal); } catch { /* The delivered prefix remains available below. */ }
-          const outcome = signal?.aborted || !this.allowed(entry) || !current ? "unknown" : status;
+          const outcome = signal?.aborted || !this.allowed(entry) || !current || cycle!==this.inputCycle ? "unknown" : status;
           const message = outcome === "delivered" ? "Native restoration and target foreground confirmed. Keyboard focus is measured separately; Read fresh pixels to inspect paint."
             : outcome === "refused" ? "Native restore refused before mutation. Ask the user to restore manually; no keys or clicks were used."
             : "Restore outcome incomplete or unknown. Retained native prefix follows; do not replay. Read fresh window state/pixels before deciding.";
@@ -2560,6 +2592,7 @@ export class ComputerSession {
   }
   /** Consume admitted control state once; retain unknown native prefixes without replay or input fallback. */
   manageWindow(ref: string, id: string, command: WindowManagementCommand, signal?: AbortSignal): Promise<ComputerResult> {
+    const cycle=this.inputCycle;
     return this.queue(async () => {
       const entry = this.entries.get(ref), observed = entry?.windowState;
       if (!entry || !observed || observed.id !== id) return this.result("refused", "Retired or missing window state. Read a fresh state.");
@@ -2576,13 +2609,14 @@ export class ComputerSession {
         const { action, ...geometry } = command;
         // Moving, sizing or activating a window can take the foreground, so it waits for this session's input turn on a shared desktop.
         return await this.leased(signal, async () => {
+          if(!await this.undisturbed(entry,cycle) || signal?.aborted)return this.result("refused","Desktop input changed before window management.");
           dispatched = true;
           const native = await this.driver.call("manage_window", { ...entry.target, state_id: observed.nativeId, operation: action, ...geometry }, signal);
           const status = native.content.some(block => block.type === "image") ? "unknown"
             : windowManagementStatus(native.structuredContent, entry.target, observed.nativeId, command, native.isError === true);
           let current = false;
           try { current = !!await this.current(ref, signal); } catch { /* Preserve the submitted prefix. */ }
-          const outcome = signal?.aborted || !this.allowed(entry) || !current ? "unknown" : status;
+          const outcome = signal?.aborted || !this.allowed(entry) || !current || cycle!==this.inputCycle ? "unknown" : status;
           return this.result(outcome, outcome === "delivered"
             ? "Native management postcondition confirmed. Foreground/focus are separate measurements; Read fresh pixels to inspect paint."
             : outcome === "refused" ? "Native management refused before mutation. No input fallback."
@@ -2745,6 +2779,7 @@ export class ComputerSession {
   }
   /** The usual admission and receipt path, also runnable from a flow that already holds the session queue. */
   private actionWork(action: Action, signal?: AbortSignal, flowAllowed?: () => boolean, confirm?: () => Promise<boolean>): () => Promise<ComputerResult> {
+    const cycle=this.inputCycle;
     return async () => {
       if (signal?.aborted) return this.result("refused", "Cancelled before action dispatch.");
       const moved = await this.refreshZone(signal);
@@ -2864,6 +2899,8 @@ export class ComputerSession {
                 !flowAllowed() || (confirm && (!await confirm() || !flowAllowed()))))
               return finish(this.result("refused", "Window or permission changed during flow admission."), "Flow stopped before dispatch.");
             if (batch && performance.now() - started >= SEQUENCE_ELAPSED_MS) return finish(this.result("refused", "Sequence time budget reached."), `${SEQUENCE_ELAPSED_MS / 60000} min elapsed budget reached during admission; no more steps dispatched.`);
+            if (!await this.undisturbed(entry,cycle) || signal?.aborted || (flowAllowed && !flowAllowed()))
+              return finish(this.result("refused", "Input generation, window or desktop activity changed. Stop; no further input dispatched."), "Interrupted before dispatch.");
             // Input may change the page, so the window's DOM snapshot retires with its native capture.
             entry.observation = undefined; entry.detail = undefined; entry.dom = undefined;
             const pointerAction = isPointerMove(step.action) || isCoordinateScroll(step) || ["click", "right_click", "double_click", "drag"].includes(step.action) || (step.action === "hold" && !!step.actions?.length) ||
@@ -2887,7 +2924,8 @@ export class ComputerSession {
               attempts.push(nativeAttempt(index, name, args));
               native = await this.driver.call(name, args, nativeSignal);
               const effect = String(native.structuredContent?.effect), status = String(native.structuredContent?.status);
-              if (yoloDispatch && ((native.isError && effect !== "refused" && status !== "refused") || ["unknown", "partial"].includes(status) || ["unknown", "partial"].includes(effect)))
+              if (yoloDispatch && (backgroundDisposition(native.structuredContent ?? {}) === "unknown" ||
+                  (native.isError && effect !== "refused" && status !== "refused") || ["unknown", "partial"].includes(status) || ["unknown", "partial"].includes(effect)))
                 this.unconfirmedUnsafeWork = true;
             } catch (error) {
               // Cancellation or transport loss may leave a scheduled native timeline running after this promise rejects.
@@ -2895,24 +2933,20 @@ export class ComputerSession {
               throw error;
             } finally { this.nativeInputsInFlight--; }
             row.completion_ms = performance.now() - started;
-            if (!this.inputAllowed(entry) || (!batch && signal?.aborted)) return finish(this.result("unknown",
+            if (cycle!==this.inputCycle || !this.inputAllowed(entry) || (!batch && signal?.aborted)) return finish(this.result("unknown",
               "Input was dispatched before permission was revoked or cancellation. Outcome withheld; native input may still have completed. Do not replay blindly."),
               "In-flight outcome withheld after revocation/cancellation.");
             const state = native.structuredContent ?? {};
             const nativeMessage = native.content.filter(c => c.type === "text").map(c => c.text).join("\n");
             // Three physical Escape presses stop input: nothing more is sent, and a running string or timeline stops part way.
             const stopped = /human_stop:/.test(nativeMessage) || state.code === "human_stop";
-            const stopRefused = stopped && (state.status === "refused" || state.effect === "refused");
-            // A real press at a point another window covers is refused by the driver before anything is pressed there.
             const covering = coveringWindow(nativeMessage);
-            // A busy UIA pixel click can report background_unavailable with an unverifiable effect. Only a
-            // clean refusal (including older code-only receipts) permits a retry with the focus taken.
-            const backgroundFailure = state.code === "background_unavailable" || state.code === "background_occluded";
-            const refused = stopRefused || state.status === "refused" || state.effect === "refused" ||
-              (backgroundFailure && state.status === undefined && state.effect === undefined && state.attempted !== true && state.delivered !== true) ||
+            const disposition = backgroundDisposition(state);
+            const refused = disposition !== undefined ? disposition === "refused" && !stopped :
+              state.status === "refused" || state.effect === "refused" ||
               ["invalid_action_target", "invalid_arguments", "stale_element_token", "conflicting_element_target", "background_uipi_blocked",
                 "key_hold_unavailable", "held_path_unavailable", "input_busy", "window_claimed"].includes(String(state.code));
-            const uncertain = native.isError || backgroundFailure || ["unknown", "partial"].includes(String(state.status)) || ["unknown", "partial"].includes(String(state.effect));
+            const uncertain = native.isError || stopped || disposition === "unknown" || ["unknown", "partial"].includes(String(state.status)) || ["unknown", "partial"].includes(String(state.effect));
             const inconsistent = !refused && !uncertain && (isSemanticAction(step.action) ? !semanticReceipt(step.action, state)
               : isPointerMove(step.action) ? delivery_mode !== "foreground" || !pointerReceipt(step, state)
               : isCoordinateScroll(step) && !scrollReceipt(step, state, delivery_mode ?? "background"));
@@ -2924,6 +2958,10 @@ export class ComputerSession {
             const status = refused ? "refused" : uncertain || inconsistent || isolatedPointerUnconfirmed ? "unknown" : "delivered";
             const receipt = isolatedPointerUnconfirmed && state.code === undefined ? { ...state, code: "isolated_pointer_unconfirmed" } : state;
             const pointerNote = isolatedPointerUnconfirmed ? "Windows did not confirm pointer input in this isolated session. Read the window before retrying." : "";
+            // A physical foreground call can itself advance the OS input clock.
+            if (focusReturn(nativeMessage)?.outcome==="human_moved") this.driver.takeover?.moved();
+            if (!await this.undisturbed(entry,cycle,status==="delivered" && delivery_mode==="foreground"))
+              return finish(this.result("unknown","Desktop input changed or could not be checked after dispatch. Stop; never replay."),"Interrupted after dispatch.");
             row.status = status; inFlight = false;
             const capability = actionCapability(step.action, name, delivery_mode ?? "background", status, receipt,
               { platform: this.driver.platform, message: nativeMessage });
@@ -2945,7 +2983,7 @@ export class ComputerSession {
             }
             highlight = await notifyWindowObserver(this.observer, entry.target, entry.identity, observed.bounds, signal,
               { kind: "action", ...(resolvedPoint ? { point: resolvedPoint } : step.element_token && mark.region ? { region: mark.region } : {}) }, undefined, activityAction, status, typedText);
-            if (!this.inputAllowed(entry) || (!batch && signal?.aborted)) {
+            if (cycle!==this.inputCycle || !this.inputAllowed(entry) || (!batch && signal?.aborted)) {
               entry.lastAction = { reason: "In-flight pointer outcome was withheld after revocation or cancellation." };
               return finish(this.result("unknown", "Input was dispatched before revocation or cancellation. Do not replay blindly."), "In-flight outcome withheld after input.");
             }
@@ -2961,7 +2999,7 @@ export class ComputerSession {
               ? "Windows posted the drag. Some apps receive the endpoints but ignore motion while the button is held. Verify the stroke or drop in the app before sending more input.\n"
               : status === "delivered" && !uia_only && (delivery_mode ?? "background") === "background" && capability.actual_delivery === "background"
               && capability.route !== "accessibility" && !isSemanticAction(step.action) && !isPointerMove(step.action)
-              ? "The window got this input in the background, which an app can ignore without an error: when the window shows no change, repeat the action with foreground: true.\n" : "";
+              ? "The window got this input in the background. The app may ignore it. Verify the actual effect; an unchanged image is not permission to repeat.\n" : "";
             const result = this.result(status, stopped ? `The human stopped computer use with Escape. ${status === "refused" ? "Nothing was sent." : "Input stopped part way; observe before anything else once computer use is on again."} Do not retry or work around it; tell the human and wait until they turn it on again with /computer-mode.`
               : cover && status === "refused" ? `Nothing was pressed: ${cover}` : `${cover ? `A press stopped: ${cover}\n` : ""}${front ?? ""}${kept ? `${kept}\n` : ""}${backgroundNote}Driver returned ${status} for ${name} (requested: ${delivery_mode ?? "background"}). ${isSemanticAction(step.action) ? "A UIA receipt is not app or focus verification. " : ""}${pointerNote || "Observe again to verify application state."}${step.action === "hold" && typeof state.summary === "string" ? `\n${state.summary}` : ""}`,
               { ...receipt, ...(returnedFocus ? { focus_return: returnedFocus.outcome } : {}), ...(step.element_token || pointerAction ? { coordinate_grounding: { input_space: step.element_token ? "native_element_token" : "window_image_pixels", transform: "cua_native_once",

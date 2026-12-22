@@ -6,15 +6,28 @@ export class ComputerStats {
     start: number; turns: number; requests: number; calls: number; errors: number; routeCalls: number;
     active: Set<string>; busy: number; since: number; first?: number; last?: number;
     scans:number; reads:number; gaps:number; longestGap:number;
+    requestAt?:number; outputs:number; outputWait:number; longestWait:number; textStarts:number;
   };
   private last?: string;
   constructor(private readonly clock = () => performance.now()) {}
   start() {
     // Automatic continuations and retries can start another low-level run before agent_settled.
-    this.run ??= { start: this.clock(), turns:0, requests:0, calls:0, errors:0, routeCalls:0, active:new Set(), busy:0, since:0, scans:0, reads:0, gaps:0, longestGap:0 };
+    this.run ??= { start: this.clock(), turns:0, requests:0, calls:0, errors:0, routeCalls:0, active:new Set(), busy:0, since:0, scans:0, reads:0, gaps:0, longestGap:0,
+      outputs:0, outputWait:0, longestWait:0, textStarts:0 };
   }
-  turn() { if(this.run)this.run.turns++; }
-  request() { if(this.run)this.run.requests++; }
+  turn() { if(this.run){this.run.turns++;this.run.requestAt=undefined;} }
+  request() {
+    if(this.run){this.run.requests++;this.run.requestAt=this.clock();}
+  }
+  /** Only the event type, never a delta, prompt, message or tool argument. An
+   * unpaired request (e.g. automatic retry) contributes no made-up latency. */
+  update(kind:string) {
+    const r=this.run;
+    if(!r || r.requestAt===undefined || (kind!=="text_delta" && kind!=="toolcall_start"))return;
+    const elapsed=this.clock()-r.requestAt;r.requestAt=undefined;
+    r.outputs++;r.outputWait+=elapsed;r.longestWait=Math.max(r.longestWait,elapsed);
+    if(kind==="text_delta")r.textStarts++;
+  }
   begin(id:string, name:string) {
     const r=this.run;
     if(!r || !name.startsWith("computer_") || r.active.has(id))return;
@@ -45,7 +58,10 @@ export class ComputerStats {
       `${r.calls} computer tool starts (${r.routeCalls} routed, ${r.errors} errors, ${r.active.size} unfinished), `+
       `${Math.round(r.busy)} ms overlapping tool intervals counted once; first-to-last tool ${Math.round(last-r.first)} ms. `+
       `${r.reads} reads, ${r.scans} scans; ${r.gaps} between-tool gaps totalling ${Math.max(0,Math.round(last-r.first-r.busy))} ms `+
-      `(longest ${Math.round(r.longestGap)} ms). Includes scheduling and other work; neither gaps nor requests measure inference time or billing.`;
+      `(longest ${Math.round(r.longestGap)} ms). Before first computer tool: ${Math.round(r.first-r.start)} ms; after last: ${Math.round(now-last)} ms. `+
+      (r.outputs?`Request event to first text delta or tool start: ${r.outputs}/${r.requests} paired (${r.textStarts} text), `+
+        `mean ${Math.round(r.outputWait/r.outputs)} ms, longest ${Math.round(r.longestWait)} ms. `:"First output timing unavailable. ")+
+      "Intervals can overlap and include network, scheduling and other work; not pure inference time or billing.";
   }
   reset() { this.run=undefined;this.last=undefined; }
   report() {return this.last??"No settled computer run in this session.";}
@@ -60,6 +76,7 @@ export function registerComputerStats(pi:ExtensionAPI) {
   pi.on("turn_start",()=>{stats.turn();});
   // Do not read the payload and never return a replacement value to the provider hook.
   pi.on("before_provider_request",()=>{stats.request();});
+  pi.on("message_update",e=>{stats.update(e.assistantMessageEvent.type);});
   pi.on("tool_execution_start",e=>{stats.begin(e.toolCallId,e.toolName);});
   pi.on("tool_execution_end",e=>{stats.end(e.toolCallId,e.isError);});
   pi.on("agent_settled",e=>{stats.settle(e.aborted);});

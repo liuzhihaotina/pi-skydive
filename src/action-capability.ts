@@ -20,6 +20,21 @@ export interface ActionCapability {
   code: string | null;
 }
 
+/** A second route is only safe after an unambiguous pre-dispatch rejection.
+ * Old drivers can return a refusal code alone. Never treat a contradictory flag,
+ * a delivered prefix or malformed evidence as an assurance of no input. */
+export function backgroundDisposition(state: Record<string, unknown>): "refused" | "unknown" | undefined {
+  if (state.code !== "background_unavailable" && state.code !== "background_occluded") return;
+  const clean = (r: Record<string, unknown>) =>
+    [r.status, r.effect].every(value => value === undefined || value === "refused") &&
+    [r.attempted, r.delivered, r.pointer_attempted, r.pointer_delivered, r.fallback].every(value => value === undefined || value === false) &&
+    [r.attempted_prefix, r.delivered_prefix, r.events_sent, r.sent_count].every(value => value === undefined || value === 0) &&
+    [r.attempted_axes, r.delivered_axes].every(value => value === undefined || (Array.isArray(value) && value.length === 0));
+  const d = state.delivery;
+  if (!clean(state) || (d !== undefined && (!d || typeof d !== "object" || Array.isArray(d) || !clean(d as Record<string, unknown>)))) return "unknown";
+  return "refused";
+}
+
 // Old and enveloped Windows MCP receipts identify the posted drag in text, without a specific structured route.
 const WINDOWS_POSTED_DRAG = /^(?:✅ |Sent, effect not verified: )Posted drag(?: \((?:right|middle) button\))? to pid \d+ from window-pixel /m;
 
