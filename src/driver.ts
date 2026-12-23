@@ -587,6 +587,7 @@ export class McpDriver implements Driver {
 
   /** EOF owns shutdown; the SDK escalates only for this child if it does not exit. */
   async close(): Promise<void> {
+    this.takeover?.close();
     this.presentation.close();
     this.activityClosed = true;
     await this.desktopActivity?.end("interrupted");

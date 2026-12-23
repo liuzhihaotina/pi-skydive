@@ -617,6 +617,52 @@ test.each(["before", "during", "in-flight-stop", "missing"])("desktop handover %
   }
 });
 
+test("desktop activity pause auto-resumes after idle, drops all old authority, and does not replay the refused action", async () => {
+  const f = await fixture("windows"), human = new HumanStop();
+  let tick = 101, now = 0, seq = 0;
+  const timers = new Map<number, { at: number; fn: () => void }>();
+  const guard = new DesktopTakeover(human, async () => tick, { idleMs: 100, pollMs: 20, now: () => now,
+    setTimer: (fn, ms) => { const id = ++seq; timers.set(id, { at: now + ms, fn }); return () => { timers.delete(id); }; } });
+  Object.assign(f.driver, { takeover: guard });
+  Object.defineProperty(f.driver, "inputStopped", { get: () => human.stopped, configurable: true });
+  human.onStop(() => { void f.resources.revokeInput(); });
+  human.onResume(() => { guard.reset(); });
+  const advance = async (ms: number) => {
+    const target = now + ms;
+    for (;;) {
+      const due = [...timers.entries()].filter(([, timer]) => timer.at <= target).sort((a, b) => a[1].at - b[1].at)[0];
+      if (!due) break;
+      timers.delete(due[0]); now = due[1].at; due[1].fn();
+      for (let i = 0; i < 5; i++) await Promise.resolve();
+    }
+    now = target; for (let i = 0; i < 5; i++) await Promise.resolve();
+  };
+  const prior = await f.read(["image"]);
+  guard.arm(100);
+  tick = 102;
+  const plan = pressPlan({ window: f.window.source, key: "space" });
+  const refused = await f.resources.input(f.window, cwd, plan);
+  expect(refused.details.status).toBe("refused");
+  expect(f.inputs()).toHaveLength(0);
+  expect(human.takeover).toBe(true);
+  expect(f.resources.grantsAuthority(prior.observation)).toBe(false);
+  await expect(f.resources.input(f.window, cwd, plan)).rejects.toThrow(/retired|human_stop|interrupted/);
+  expect(f.inputs()).toHaveLength(0);
+  await advance(80);
+  expect(human.stopped).toBe(true);
+  tick = 103;
+  await advance(20);
+  expect(human.stopped).toBe(true);
+  await advance(120);
+  expect(human.stopped).toBe(false);
+  expect(f.inputs()).toHaveLength(0);
+  await expect(f.resources.input(f.window, cwd, plan)).rejects.toThrow(/retired/);
+  expect(f.inputs()).toHaveLength(0);
+  await f.read(["image"]);
+  const delivered = await f.resources.input(f.window, cwd, plan);
+  expect(delivered.details.status).toBe("delivered");
+  expect(f.inputs()).toHaveLength(1);
+});
 test("a guarded agent run ending spends its old image before a new request can use it",async()=>{
   const f=await fixture("windows"),human=new HumanStop();
   Object.assign(f.driver,{takeover:new DesktopTakeover(human,async()=>42)});

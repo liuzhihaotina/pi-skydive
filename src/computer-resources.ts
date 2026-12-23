@@ -475,7 +475,7 @@ export class ComputerResources {
     return aborted || this.local?.guardsDesktop ? this.revokeInput(!aborted) : this.cancelFlows();
   }
   private checkCycle(cycle:number) {
-    if(cycle!==this.inputCycle)throw new ComputerRequestError("Input was interrupted. Stop; obtain a fresh observation after the human resumes.");
+    if(cycle!==this.inputCycle)throw new ComputerRequestError("Input was interrupted. Stop; obtain a fresh observation after resume.");
   }
   cancelFlows(clear = false) {
     this.flowEpoch++; // Invalidate a start still resolving the observation's owner.
@@ -934,7 +934,7 @@ export class ComputerResources {
     const cycle=this.inputCycle;
     const autoSense=views?.includes("sense");
     if(autoSense && views){
-      if(this.local?.desktopStopped)throw new ComputerRequestError("human_stop: desktop input paused. Wait for the human to resume.");
+      if(this.local?.desktopStopped)throw new ComputerRequestError("human_stop: desktop input paused or stopped. Wait for resume, then read again.");
       const kind=views.includes("page-image")?"page":"window";
       if(!this.fast || address.kind!=="window" || this.remoteWindow(address.ref) || views.length!==2 ||
          (kind==="window" && !views.includes("image")) || !this.local?.quickTargets().some(t=>t.ref===address.ref && t.kind===kind) ||
@@ -961,7 +961,7 @@ export class ComputerResources {
         return result;
       }catch{
         this.retireWindow(ref);this.needsRead.add(ref);
-        if(this.local?.desktopStopped)throw new ComputerRequestError("human_stop: desktop input paused during sensor setup. Wait for the human to resume.");
+        if(this.local?.desktopStopped)throw new ComputerRequestError("human_stop: desktop input paused during sensor setup. Wait for resume, then read again.");
         if(signal?.aborted || cycle!==this.inputCycle || job.signal.aborted)
           throw new ComputerRequestError("Sensor setup cancelled or permission changed. No input authorized.");
         throw new ComputerRequestError("Could not arm the requested sensor. No input authorized.");
@@ -1575,7 +1575,7 @@ export class ComputerResources {
         this.retireWindow(ref);this.needsRead.add(ref);
         const result=await readVisualList(p,source.png,port,this.ink.read,cancel);
         if(!live() || !port.live())return {...result,items:[],rows:0,duplicates:0,unconfirmed:0,outcome:"cancelled" as const,
-          reason:local.desktopStopped?"human_stop: wait for the user to resume":"interrupted"};
+          reason:local.desktopStopped?"human_stop: wait for resume, then read again":"interrupted"};
         return result;
       });
     }finally{
@@ -1800,7 +1800,7 @@ export class ComputerResources {
       this.wakeStats?.(live() && !cancel.aborted && result.outcome==="observed",result.frames,result.slow_pauses,result.page_wakes);
       if(!live() || cancel.aborted && result.outcome==="observed"){
         const {text,signal:hit,noticed_ms,confirmed_ms,...counts}=result;
-        return {...counts,outcome:"cancelled",reason:session.desktopStopped?"human_stop: wait for the user to resume":"interrupted"};
+        return {...counts,outcome:"cancelled",reason:session.desktopStopped?"human_stop: wait for resume, then read again":"interrupted"};
       }
       return result;
     }finally{
@@ -2338,7 +2338,7 @@ export class ComputerResources {
   private interrupted(ref:string,result:ComputerResult):ComputerResult {
     this.retireWindow(ref);this.needsRead.add(ref);
     const attempts=result.details.action_attempts, uncertain=result.details.status!=="refused" || attempts?.some(a=>a.outcome!=="refused");
-    return {content:[{type:"text",text:"Desktop input interrupted. Stop; no replay. Wait for the human and read again."}],isError:true,
+    return {content:[{type:"text",text:"Desktop input changed or stopped. Stop; no replay. Wait for resume, then read the current window again."}],isError:true,
       details:{status:uncertain?"unknown":"refused",mode:this.getMode(),window_ref:ref,action_attempts:attempts,state:{code:"input_generation_expired"}}};
   }
 

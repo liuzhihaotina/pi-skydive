@@ -723,7 +723,7 @@ export function registerComputerTools(pi: ExtensionAPI, resources: ComputerResou
         if(params.action==="until"){
           const r=await resources.until(params,ctx.cwd,signal);
           const {text:untrusted,...metrics}=r;
-          const guidance=resources.localStopped?"human_stop: wait for the user to resume.":"Read again before input.";
+          const guidance=resources.localStopped?"human_stop: wait for resume, then read again.":"Read again before input.";
           const text=`Visual wait: ${r.outcome}. No input. Old view retired. ${guidance} ${JSON.stringify(metrics)}`+
             (untrusted!==undefined?` Untrusted OCR data: ${JSON.stringify(untrusted)}`:"");
           return {content:[{type:"text" as const,text}],details:metrics,structuredContent:JSON.parse(JSON.stringify(r)) as JsonValue,
@@ -735,7 +735,7 @@ export function registerComputerTools(pi: ExtensionAPI, resources: ComputerResou
         return {content:[{type:"text" as const,text}],details:{state:r.state,frames:r.frames},
           structuredContent:JSON.parse(JSON.stringify({...r,outcome:"observed",effect:"not-applied"})) as JsonValue};
       }catch{
-        const text=resources.localStopped?"human_stop: stop and wait for the user to resume.":
+        const text=resources.localStopped?"human_stop: stop and wait for resume, then read again.":
           "Sense unavailable. Check the explicit current image, ownership, scope and deadline. Stop and read again; never bypass a refusal.";
         return {content:[{type:"text" as const,text}],details:{},structuredContent:{outcome:"refused",effect:"not-applied",text},isError:true};
       }

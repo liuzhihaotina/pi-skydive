@@ -3179,7 +3179,7 @@ export class ComputerSession {
             const receipt = isolatedPointerUnconfirmed && state.code === undefined ? { ...state, code: "isolated_pointer_unconfirmed" } : state;
             const pointerNote = isolatedPointerUnconfirmed ? "Windows did not confirm pointer input in this isolated session. Read the window before retrying." : "";
             // A physical foreground call can itself advance the OS input clock.
-            if (focusReturn(nativeMessage)?.outcome==="human_moved") this.driver.takeover?.moved();
+            if (focusReturn(nativeMessage)?.outcome==="human_moved") this.driver.takeover?.moved(entry.target, entry.identity);
             if (!await this.undisturbed(entry,cycle,status==="delivered" && delivery_mode==="foreground"))
               return finish(this.result("unknown","Desktop input changed or could not be checked after dispatch. Stop; never replay."),"Interrupted after dispatch.");
             row.status = status; inFlight = false;

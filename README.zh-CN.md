@@ -32,7 +32,7 @@ V1–V24 是本分支的开发阶段，不是上游的 npm 版本号。分析文
 | V12 | [`computer_vision`](src/visual-semantic.ts) 用 Windows OCR、图标和相对位置定位，点击前复核整块搜索区 | 自绘 Windows 9/9、Chrome Canvas 6/6 正确；12 个反例均未点击。仅限明确标签及受支持图标。 |
 | V13 | [`computer_route`](src/window-route.ts) 在派发前选择 DOM、UIA 或明确授权的视觉路径；增加 [`/computer-stats`](src/computer-stats.ts) | 6 类受控界面各 6 次，共 36/36 次单击核验正确，20 个禁止派发用例无输入。效果不明不换路径重试。 |
 | V14 | [`computer_scan`](src/visual-scan.ts) 一张图读取至多 10 个区域，或按预先确认的列表连续打开至多 6 个只读预览 | Chrome、Edge 的英文画布与中文 HTML 共 24/24 条详情核验正确。10 个派发前反例无点击；16 个派发后异常均未重放。 |
-| V15 | [核验滚动方向](src/scroll-motion.ts)、[识别矛盾回执](src/action-capability.ts)、[检测桌面活动并中止旧动作](src/desktop-takeover.ts) | 原生滚动 24/24、浏览器滚动 8/8 与独立日志一致。接管检查使用系统输入时间戳，不是持续监控全局键鼠。 |
+| V15 | [核验滚动方向](src/scroll-motion.ts)、[识别矛盾回执](src/action-capability.ts)、[检测桌面活动暂停并在空闲后自动恢复](src/desktop-takeover.ts) | 原生滚动 24/24、浏览器滚动 8/8 与独立日志一致。接管检查使用系统输入时间戳，不是持续监控全局键鼠。 |
 | V16 | [本地短指令](src/quick-commands.ts)在模型回合前处理明确的导航请求，[浏览器检查](src/web-quick.ts)核对目标和结果 | 本机 Pi RPC 对照中 12 次直达滚动共 0 次模型请求。普通问题仍到达提供方。 |
 | V17 | [在模型等待期间观察窗口](src/visual-sense.ts)，采到变化即阻止旧动作，即使画面恢复也不重新放行 | 短提示消失后，未开启时 6/6 次仍点击，开启后 0/10 次点击。这项按需检查会增加延迟。 |
 | V18 | [模型响应流结束前并行做本地文字识别](src/stream-plan.ts)。每次只准备一条读取或有标签的画布点击，不提前派发输入 | 已完成的正例有 34 次可信单击、12 次精确读取。Chrome 的 9 个反例无指针事件。Edge 原测试在后续用例准备阶段中断。 |
@@ -268,6 +268,7 @@ pi.cmd --no-session --no-extensions -e builtin:tool-search -e builtin:codemode -
 ```
 
 - 启动后先用 `/computer-mode` 核对权限，建议用 `/computer-mode safe` 在一次性窗口体验。快速模式不授予额外权限。启用急停时，1 秒内连续按 3 次 Esc 停止输入。SAFE 是窗口所有权限制，不是操作系统沙箱。
+- 快速模式在本地 Windows 上检测到桌面输入时钟变化时会暂停、取消旧动作并等待。桌面连续约 2 秒没有新输入后会自动恢复，并要求 Agent 重新读取窗口；不会重放被中断或结果不明的动作。若无法确认空闲，会保持暂停，也可输入 `/computer-mode` 手动恢复。这里只读取 Windows 最后输入时间戳，不读取按键或指针历史。Esc 连按三次急停仍需手动恢复。
 - `PI_COMPUTER_USE_FAST=1` 开启实验工具；关闭它不等于回退所有底层修复。`/computer-stats` 展示最近一次已结束任务的时间、工具占用和调用间隙；间隙还可能包含调度、网络、其他工具和用户等待。
 - **`PI_COMPUTER_USE_FAST=1` 是什么：** 它是启动 Pi 时的进程环境变量，不是 Pi 的斜杠命令，也不是 YOLO 开关。它只启用快速试用工具，不授予额外窗口权限，也不改变 SAFE。必须在启动 `pi` 的同一 PowerShell 中提前设置；它只对从该终端启动的进程生效。若要对当前 Windows 用户持久化，执行 `[Environment]::SetEnvironmentVariable('PI_COMPUTER_USE_FAST','1','User')`，然后退出并重新打开 Pi。在某个终端设为 `'0'` 可关闭该终端的启动开关。匹配的 `pi-skydive-dev.json` 开发配置会让快速模式默认开启；显式 `PI_COMPUTER_USE_FAST=0` 可覆盖它。
 - **新机器或新会话：** 先克隆仓库并执行上面的安装准备命令，再在该 PowerShell 中设置 `$env:PI_COMPUTER_USE_FAST='1'` 后启动新的 Pi 进程；或设置用户环境变量后重新打开 Pi。已在运行的 Pi 不会读取终端后来修改的环境变量，环境变更需要重启；源码更新用 `git pull --ff-only` 后重启，或使用可选开发配置的空闲重载。默认安全优化不需要开发配置或额外功能开关。启动后用 `/computer-mode` 确认当前为 SAFE；只有用户本人可以输入 `/computer-mode yolo`。
@@ -281,7 +282,7 @@ pi.cmd --no-session --no-extensions -e builtin:tool-search -e builtin:codemode -
 - [单次推理降档](docs/computer-resources.md#one-step-reasoning-pace-windows-fast-trial)可在空闲时用 `/computer-pace status`、`/computer-pace on` 和 `/computer-pace off` 查看或切换。快速模式下，兼容模型按声明执行单个简单视觉后续时默认开启。`PI_COMPUTER_USE_PACE=0` 可在启动时移除该选项。
 - `/computer-history status` 查看截图处理策略。快速模式下默认 `exact`，可用 `/computer-history off` 关闭本会话选项；`PI_COMPUTER_USE_HISTORY=0` 可移除入口，`compact` 需明确设置。历史局部图和编号不能用于定位输入。
 - 对于可信的本地开发目录，[可选的开发配置](docs/computer-resources.md#local-development-profile-and-idle-reload)支持通过类型检查后在空闲时重载。`/skydive status` 查看已加载的代码指纹、功能开关和监视状态。
-- 本地 `npm run typecheck` 和 **69 个相关测试文件的 2,054 项单测**通过。V18 的 Chrome 原回归两次在计划发出前记录到意外鼠标移动，无输入调用的对照也能复现。将浏览器启动页与测试页分开后，6 个用例均通过。V20 的 Edge 真机检查只完成了一部分。这不是全仓 CI 或全部软件兼容性证明。Windows 原生后台坐标点击仍可能返回 `unknown`，不能把浏览器成功当作该问题已解决。
+- 本地 `npm run typecheck` 和 **69 个相关测试文件的 2,061 项单测**通过。V18 的 Chrome 原回归两次在计划发出前记录到意外鼠标移动，无输入调用的对照也能复现。将浏览器启动页与测试页分开后，6 个用例均通过。V20 的 Edge 真机检查只完成了一部分。这不是全仓 CI 或全部软件兼容性证明。Windows 原生后台坐标点击仍可能返回 `unknown`，不能把浏览器成功当作该问题已解决。
 
 ### 长期日常使用：配置一次
 

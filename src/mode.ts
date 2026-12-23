@@ -4,7 +4,7 @@ import { HumanStop } from "./human-stop.ts";
 
 /**
  * Register a user command, not a model tool. Restore user policy on reload; never start a native runtime here.
- * The human's stop (Escape pressed three times) shows as STOPPED until the human selects a mode again.
+ * Escape shows as STOPPED until the human selects a mode again. Desktop activity shows as PAUSED and auto-resumes after idle; selecting a mode still resumes manually.
  */
 export function registerComputerMode(pi: ExtensionAPI, clearFrame: () => Promise<void> = async () => {}, canEnterSafe: () => boolean = () => true,
   humanStop = new HumanStop()): (() => ComputerMode) & { select: (args: string, ctx: ExtensionCommandContext) => Promise<void>; applyPreference: (value: ComputerMode, ctx: ExtensionContext) => Promise<boolean>; allowsPreference: (value: ComputerMode) => boolean; recordPreference: () => void } {
@@ -12,16 +12,32 @@ export function registerComputerMode(pi: ExtensionAPI, clearFrame: () => Promise
   let ui: ExtensionContext["ui"] | undefined;
   const show = (ctx?: ExtensionContext) => {
     if (ctx) ui = ctx.hasUI ? ctx.ui : undefined;
-    ui?.setStatus("computer-use", humanStop.stopped ? "Computer: STOPPED" : `Computer: ${mode.toUpperCase()}`);
+    ui?.setStatus("computer-use", !humanStop.stopped ? `Computer: ${mode.toUpperCase()}` : humanStop.takeover ? "Computer: PAUSED" : "Computer: STOPPED");
   };
   humanStop.onStop(() => {
     show();
-    const reason = humanStop.takeover ? "Desktop input changed during automation. A person may have taken control." : "Escape was pressed three times.";
+    if (humanStop.takeover) {
+      const reason = "Desktop input changed during automation. A person may have taken control.";
+      ui?.notify(`${reason} Computer input is paused until the desktop is idle, then resumes automatically. Do not send input; re-read the window before any new action.`, "warning");
+      pi.sendMessage({ customType: "computer-use-stop", display: true,
+        content: `${reason} Computer input is paused until desktop activity is idle; it will resume automatically. Do not send input, retry or work around it while paused. After resume, read the current window and verify its state before any action. Never replay an interrupted or uncertain action.` },
+      { deliverAs: "steer" });
+      return;
+    }
+    const reason = "Escape was pressed three times.";
     ui?.notify(`Computer use stopped: ${reason} Agent input on your desktop is off; /computer-mode safe or /computer-mode yolo turns it on again.`, "warning");
     // Steer a running turn, or wait for the next one: the agent must not keep planning desktop input.
     pi.sendMessage({ customType: "computer-use-stop", display: true,
       content: `${reason} Every computer action on this desktop is refused until the human turns it on again with /computer-mode. Do not retry or work around it; tell the human what you were doing and wait.` },
     { deliverAs: "steer" });
+  });
+  humanStop.onResume((source) => {
+    show();
+    if (source !== "idle") return;
+    ui?.notify("Desktop input is idle. Computer use resumed automatically; read the current window before acting.", "info");
+    pi.sendMessage({ customType: "computer-use-stop", display: true,
+      content: "The desktop is idle again. Computer use resumed automatically. Read the current window and verify its state before any action. Never replay an interrupted or uncertain action." },
+    { deliverAs: "followUp", triggerTurn: true });
   });
   const restore = async (ctx: ExtensionContext) => {
     mode = "yolo";
@@ -62,7 +78,7 @@ export function registerComputerMode(pi: ExtensionAPI, clearFrame: () => Promise
     }
     show(ctx);
     if (humanStop.stopped) {
-      ctx.ui.notify(`Computer mode: STOPPED by ${humanStop.takeover?"desktop activity":"Escape"} (${mode.toUpperCase()} when on). /computer-mode safe or /computer-mode yolo turns it on again.`, "warning");
+      ctx.ui.notify(`Computer mode: ${humanStop.takeover?"PAUSED by desktop activity (resumes after idle)":"STOPPED by Escape"} (${mode.toUpperCase()} when on). /computer-mode safe or /computer-mode yolo resumes it now.`, "warning");
       return;
     }
     ctx.ui.notify(`Computer mode: ${mode.toUpperCase()}${resumed ? ", on again" : ""}. ${mode === "safe" ? "Only session-opened windows are allowed." : "Desktop-wide UI access is allowed."} Not an OS sandbox.`, "info");

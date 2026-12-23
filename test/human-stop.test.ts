@@ -143,3 +143,60 @@ test("the stop shows as STOPPED, tells the agent, and selecting a mode turns com
   expect(ctx.ui.setStatus).toHaveBeenLastCalledWith("computer-use", "Computer: YOLO");
   expect(sendMessage).toHaveBeenLastCalledWith(expect.objectContaining({ content: expect.stringContaining("on again") }), { deliverAs: "nextTurn" });
 });
+
+test("desktop activity pauses with fresh-read guidance and resumes on idle without a manual /computer-mode", async () => {
+  const commands = new Map<string, { handler(args: string, ctx: ExtensionCommandContext): Promise<void> }>();
+  const events = new Map<string, (event: unknown, ctx: ExtensionCommandContext) => unknown>();
+  const sendMessage = vi.fn();
+  const pi = { registerCommand: (name: string, command: never) => commands.set(name, command), on: (name: string, handler: never) => events.set(name, handler),
+    appendEntry: vi.fn(), sendMessage } as unknown as ExtensionAPI;
+  const ctx = { hasUI: true, ui: { setStatus: vi.fn(), notify: vi.fn() }, sessionManager: { getBranch: () => [] } } as unknown as ExtensionCommandContext;
+  const stop = new HumanStop();
+  registerComputerMode(pi, async () => {}, () => true, stop);
+  await events.get("session_start")!({}, ctx);
+  stop.stop("desktop-activity");
+  expect(stop.takeover).toBe(true);
+  expect(ctx.ui.setStatus).toHaveBeenLastCalledWith("computer-use", "Computer: PAUSED");
+  expect(ctx.ui.notify).toHaveBeenLastCalledWith(expect.stringContaining("paused until the desktop is idle"), "warning");
+  const steer = sendMessage.mock.calls.at(-1)!;
+  expect(steer[0]).toMatchObject({ customType: "computer-use-stop" });
+  expect(steer[0].content).toContain("resume automatically");
+  expect(steer[0].content).toContain("Never replay");
+  expect(steer[0].content).not.toContain("until the human turns it on");
+  expect(steer[1]).toEqual({ deliverAs: "steer" });
+  // Escape during an activity pause upgrades the stop; an idle resume must not undo it.
+  stop.stop();
+  expect(stop.takeover).toBe(false);
+  expect(stop.stopped).toBe(true);
+  expect(ctx.ui.setStatus).toHaveBeenLastCalledWith("computer-use", "Computer: STOPPED");
+  stop.resume("manual");
+  expect(stop.stopped).toBe(false);
+  // Restart a temporary activity pause and let the idle watcher resume it.
+  stop.stop("desktop-activity");
+  const idleCount = sendMessage.mock.calls.length;
+  stop.resume("idle");
+  expect(stop.stopped).toBe(false);
+  expect(ctx.ui.setStatus).toHaveBeenLastCalledWith("computer-use", "Computer: YOLO");
+  expect(ctx.ui.notify).toHaveBeenLastCalledWith(expect.stringContaining("resumed automatically"), "info");
+  expect(sendMessage.mock.calls.length).toBe(idleCount + 1);
+  expect(sendMessage).toHaveBeenLastCalledWith(expect.objectContaining({ customType: "computer-use-stop", content: expect.stringContaining("Read the current window"), }), { deliverAs: "followUp", triggerTurn: true });
+  expect(sendMessage.mock.calls.at(-1)![0].content).toContain("Never replay");
+});
+
+test("a manual mode selection still resumes an activity pause without duplicate idle guidance", async () => {
+  const commands = new Map<string, { handler(args: string, ctx: ExtensionCommandContext): Promise<void> }>();
+  const events = new Map<string, (event: unknown, ctx: ExtensionCommandContext) => unknown>();
+  const sendMessage = vi.fn();
+  const pi = { registerCommand: (name: string, command: never) => commands.set(name, command), on: (name: string, handler: never) => events.set(name, handler),
+    appendEntry: vi.fn(), sendMessage } as unknown as ExtensionAPI;
+  const ctx = { hasUI: true, ui: { setStatus: vi.fn(), notify: vi.fn() }, sessionManager: { getBranch: () => [] } } as unknown as ExtensionCommandContext;
+  const stop = new HumanStop();
+  registerComputerMode(pi, async () => {}, () => true, stop);
+  await events.get("session_start")!({}, ctx);
+  stop.stop("desktop-activity");
+  await commands.get("computer-mode")!.handler("safe", ctx);
+  expect(stop.stopped).toBe(false);
+  expect(ctx.ui.setStatus).toHaveBeenLastCalledWith("computer-use", "Computer: SAFE");
+  expect(sendMessage).toHaveBeenLastCalledWith(expect.objectContaining({ content: expect.stringContaining("turned computer use on") }), { deliverAs: "nextTurn" });
+  expect(ctx.ui.notify).toHaveBeenLastCalledWith(expect.stringContaining("Computer mode: SAFE"), "info");
+});
